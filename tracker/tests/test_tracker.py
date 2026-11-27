@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -8,8 +9,28 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.config import Settings
 from app.mavlink_inspect import extract_remote_id, inspect_mavlink_payload
-from app.storage import TrackerStorage
+from app.storage import TrackerStorage, format_date
 from app.tracker import MqttSignalTracker
+
+
+def make_settings(tmp: str) -> Settings:
+    return Settings(
+        mqtt_host="127.0.0.1",
+        mqtt_port=1883,
+        mqtt_user="pilot",
+        mqtt_pass="pilot123",
+        mqtt_topic="p3000m/c2/+/tx",
+        loss_timeout_ms=250,
+        flight_end_timeout_sec=120,
+        watcher_interval_ms=20,
+        tz_offset_hours=7,
+        retention_days=30,
+        log_max_bytes=1024 * 1024,
+        log_backup_count=2,
+        db_path=os.path.join(tmp, "tracker.db"),
+        event_log_path=os.path.join(tmp, "events.log"),
+        event_jsonl_path=os.path.join(tmp, "events.jsonl"),
+    )
 
 
 class TestMavlinkAndTracker(unittest.TestCase):
@@ -38,22 +59,7 @@ class TestMavlinkAndTracker(unittest.TestCase):
 
     def test_loss_and_recovery_250ms(self):
         with tempfile.TemporaryDirectory() as tmp:
-            settings = Settings(
-                mqtt_host="127.0.0.1",
-                mqtt_port=1883,
-                mqtt_user="pilot",
-                mqtt_pass="pilot123",
-                mqtt_topic="p3000m/c2/+/tx",
-                loss_timeout_ms=250,
-                watcher_interval_ms=20,
-                tz_offset_hours=7,
-                retention_days=30,
-                log_max_bytes=1024 * 1024,
-                log_backup_count=2,
-                db_path=os.path.join(tmp, "tracker.db"),
-                event_log_path=os.path.join(tmp, "events.log"),
-                event_jsonl_path=os.path.join(tmp, "events.jsonl"),
-            )
+            settings = make_settings(tmp)
             storage = TrackerStorage(
                 db_path=settings.db_path,
                 event_log_path=settings.event_log_path,
@@ -145,6 +151,113 @@ class TestMavlinkAndTracker(unittest.TestCase):
                 # Ensure get_timeseries falls back to SQLite when in-memory window is incomplete after restart
                 ts_list = tracker2.get_timeseries("1866ASDD0000VT5", window_seconds=300)
                 self.assertGreaterEqual(len(ts_list), 1)
+            finally:
+                storage.close()
+
+    def test_flight_end_after_2min_and_daily_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(tmp)
+            storage = TrackerStorage(
+                db_path=settings.db_path,
+                event_log_path=settings.event_log_path,
+                event_jsonl_path=settings.event_jsonl_path,
+                tz=settings.tz,
+            )
+            try:
+                tracker = MqttSignalTracker(settings, storage)
+                topic = "p3000m/c2/1866ASDD0000VT5/tx"
+                pkt = b"\xFD\x09" + b"\x00" * 19
+                # Anchor on 2026-11-27 08:00:00 UTC+7 (01:00:00 UTC)
+                day1_wall = 1795741200.0
+                day1_str = format_date(day1_wall, settings.tz)
+                day2_wall = day1_wall + 86400.0
+                day2_str = format_date(day2_wall, settings.tz)
+                self.assertNotEqual(day1_str, day2_str)
+
+                # Flight #1 starts at mono=100.0
+                tracker.handle_packet(topic, pkt, now_mono=100.0, now_wall=day1_wall)
+                # Real outage: 100.0 -> 100.40 -> 100.90 (900 ms)
+                tracker.check_timeouts_and_sample(now_mono=100.40, now_wall=day1_wall + 0.40, sample_now=False)
+                tracker.handle_packet(topic, pkt, now_mono=100.90, now_wall=day1_wall + 0.90)
+                # End of flight: >250ms triggers LOST, then >120s converts to FLIGHT_ENDED & cancels trailing outage
+                tracker.check_timeouts_and_sample(now_mono=101.30, now_wall=day1_wall + 1.30, sample_now=False)
+                tracker.drain_write_queue_sync()
+                self.assertEqual(len(storage.query_outages(status="OPEN")), 1)
+
+                tracker.check_timeouts_and_sample(now_mono=221.00, now_wall=day1_wall + 121.00, sample_now=True)
+                tracker.drain_write_queue_sync()
+
+                snap = tracker.get_status_snapshot()
+                self.assertEqual(snap["devices"][0]["status"], "FLIGHT_ENDED")
+                self.assertEqual(snap["devices"][0]["total_outages"], 1)
+                self.assertEqual(len(storage.query_outages(status="OPEN")), 0)
+                self.assertEqual(len(storage.query_outages()), 1)
+
+                flights_day1 = storage.query_flights(flight_date=day1_str)["flights"]
+                self.assertEqual(len(flights_day1), 1)
+                self.assertEqual(flights_day1[0]["flight_no"], 1)
+                self.assertEqual(flights_day1[0]["status"], "ENDED")
+                self.assertAlmostEqual(flights_day1[0]["end_ts"], day1_wall + 0.90, places=2)
+                self.assertEqual(flights_day1[0]["outage_count"], 1)
+
+                # Flight #2 on same day -> flight_no == 2
+                tracker.handle_packet(topic, pkt, now_mono=300.0, now_wall=day1_wall + 200.0)
+                tracker.check_timeouts_and_sample(now_mono=421.0, now_wall=day1_wall + 321.0, sample_now=False)
+                tracker.drain_write_queue_sync()
+
+                flights_day1_after = storage.query_flights(flight_date=day1_str)["flights"]
+                self.assertEqual([f["flight_no"] for f in flights_day1_after], [2, 1])
+
+                # Next day -> resets back to flight_no == 1
+                tracker.handle_packet(topic, pkt, now_mono=86500.0, now_wall=day2_wall)
+                tracker.drain_write_queue_sync()
+                flights_day2 = storage.query_flights(flight_date=day2_str)["flights"]
+                self.assertEqual(len(flights_day2), 1)
+                self.assertEqual(flights_day2[0]["flight_no"], 1)
+                self.assertEqual(flights_day2[0]["status"], "ACTIVE")
+            finally:
+                storage.close()
+
+    def test_legacy_db_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(tmp)
+            # Create old schema DB without flights table or outages.flight_id
+            conn = sqlite3.connect(settings.db_path)
+            conn.executescript(
+                """
+                CREATE TABLE devices (
+                    remote_id TEXT PRIMARY KEY, topic TEXT NOT NULL, status TEXT NOT NULL,
+                    first_seen_ts REAL NOT NULL, last_packet_ts REAL NOT NULL,
+                    last_lost_ts REAL, last_recovered_ts REAL,
+                    total_packets INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_mav_frames INTEGER NOT NULL DEFAULT 0, total_outages INTEGER NOT NULL DEFAULT 0,
+                    total_downtime_ms REAL NOT NULL DEFAULT 0, max_gap_ms REAL NOT NULL DEFAULT 0,
+                    last_sysid INTEGER
+                );
+                CREATE TABLE outages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, remote_id TEXT NOT NULL, topic TEXT NOT NULL,
+                    lost_at_ts REAL NOT NULL, detected_at_ts REAL NOT NULL, recovered_at_ts REAL,
+                    duration_ms REAL, status TEXT NOT NULL, severity TEXT NOT NULL, note TEXT DEFAULT ''
+                );
+                CREATE TABLE rate_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, remote_id TEXT NOT NULL, ts REAL NOT NULL,
+                    mqtt_hz REAL NOT NULL, bytes_per_sec REAL NOT NULL, mav_fps REAL NOT NULL,
+                    att_hz REAL NOT NULL, max_gap_ms REAL NOT NULL, lost_flag INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.close()
+
+            storage = TrackerStorage(
+                db_path=settings.db_path,
+                event_log_path=settings.event_log_path,
+                event_jsonl_path=settings.event_jsonl_path,
+                tz=settings.tz,
+            )
+            try:
+                cols = {r[1] for r in storage._conn.execute("PRAGMA table_info(outages)").fetchall()}
+                self.assertIn("flight_id", cols)
+                self.assertEqual(storage.get_next_flight_no("1866ASDD0000VT5", "2026-11-27"), 1)
             finally:
                 storage.close()
 

@@ -10,7 +10,7 @@ import paho.mqtt.client as mqtt
 
 from .config import Settings
 from .mavlink_inspect import extract_remote_id, inspect_mavlink_payload
-from .storage import TrackerStorage, format_ts
+from .storage import TrackerStorage, format_date, format_ts
 
 logger = logging.getLogger("tdm2421.tracker")
 
@@ -19,15 +19,21 @@ logger = logging.getLogger("tdm2421.tracker")
 class DeviceRuntime:
     remote_id: str
     topic: str
-    status: str  # "ONLINE" | "LOST" | "OFFLINE"
+    status: str  # "ONLINE" | "LOST" | "FLIGHT_ENDED" | "OFFLINE"
     first_seen_wall: float
     last_rx_wall: float
     last_rx_mono: float
     last_lost_wall: Optional[float] = None
+    prev_lost_wall: Optional[float] = None
     last_recovered_wall: Optional[float] = None
     open_lost_wall: Optional[float] = None
     open_detected_wall: Optional[float] = None
     open_outage_key: Optional[int] = None
+    current_flight_key: Optional[int] = None
+    current_flight_date: Optional[str] = None
+    current_flight_no: int = 0
+    current_flight_start_wall: Optional[float] = None
+    current_flight_end_wall: Optional[float] = None
     total_packets: int = 0
     total_bytes: int = 0
     total_mav_frames: int = 0
@@ -70,7 +76,10 @@ class MqttSignalTracker:
         self._writer_thread: Optional[threading.Thread] = None
         self._write_queue: "queue.Queue[Optional[tuple[str, Any]]]" = queue.Queue()
         self._open_db_ids: Dict[int, int] = {}
+        self._flight_db_ids: Dict[int, int] = {}
+        self._flight_counters: Dict[tuple[str, str], int] = {}
         self._next_outage_key = 1
+        self._next_flight_key = 1
         self._mqtt_client: Optional[mqtt.Client] = None
         self._mqtt_connected = False
         self._last_mqtt_error = ""
@@ -82,6 +91,8 @@ class MqttSignalTracker:
         now_mono = time.monotonic()
         for row in self.storage.load_devices():
             rid = row["remote_id"]
+            latest = self.storage.query_flights(remote_id=rid, limit=1)["flights"]
+            last_f = latest[0] if latest else None
             self._devices[rid] = DeviceRuntime(
                 remote_id=rid,
                 topic=row["topic"],
@@ -90,7 +101,12 @@ class MqttSignalTracker:
                 last_rx_wall=row["last_packet_ts"],
                 last_rx_mono=now_mono,
                 last_lost_wall=row.get("last_lost_ts"),
+                prev_lost_wall=row.get("last_lost_ts"),
                 last_recovered_wall=row.get("last_recovered_ts"),
+                current_flight_date=last_f["flight_date"] if last_f else None,
+                current_flight_no=int(last_f["flight_no"]) if last_f else 0,
+                current_flight_start_wall=last_f["start_ts"] if last_f else None,
+                current_flight_end_wall=last_f["end_ts"] if last_f else None,
                 total_packets=int(row["total_packets"]),
                 total_bytes=int(row["total_bytes"]),
                 total_mav_frames=int(row["total_mav_frames"]),
@@ -164,6 +180,85 @@ class MqttSignalTracker:
         now_wall = time.time()
         self.handle_packet(msg.topic, msg.payload, now_mono=now_mono, now_wall=now_wall)
 
+    def _start_new_flight_locked(self, dev: DeviceRuntime, topic: str, now_wall: float) -> None:
+        fdate = format_date(now_wall, self.settings.tz)
+        pair = (dev.remote_id, fdate)
+        if pair not in self._flight_counters:
+            next_no = self.storage.get_next_flight_no(dev.remote_id, fdate)
+        else:
+            next_no = self._flight_counters[pair] + 1
+        self._flight_counters[pair] = next_no
+
+        fkey = self._next_flight_key
+        self._next_flight_key += 1
+
+        dev.current_flight_key = fkey
+        dev.current_flight_date = fdate
+        dev.current_flight_no = next_no
+        dev.current_flight_start_wall = now_wall
+        dev.current_flight_end_wall = None
+        dev.win_pkts = 0
+        dev.win_bytes = 0
+        dev.win_mav_frames = 0
+        dev.win_att_frames = 0
+        dev.win_max_gap_ms = 0.0
+
+        self._write_queue.put(
+            (
+                "start_flight",
+                {
+                    "flight_key": fkey,
+                    "remote_id": dev.remote_id,
+                    "topic": topic,
+                    "flight_date": fdate,
+                    "flight_no": next_no,
+                    "start_ts": now_wall,
+                },
+            )
+        )
+
+    def _end_active_flight_locked(
+        self,
+        dev: DeviceRuntime,
+        end_wall: float,
+        cancel_outage: bool = True,
+    ) -> None:
+        cancel_outage_key: Optional[int] = None
+        if cancel_outage and dev.open_outage_key is not None:
+            cancel_outage_key = dev.open_outage_key
+            dev.total_outages = max(0, dev.total_outages - 1)
+            dev.last_lost_wall = dev.prev_lost_wall
+
+        fkey = dev.current_flight_key
+        if fkey is not None:
+            self._write_queue.put(
+                (
+                    "end_flight",
+                    {
+                        "flight_key": fkey,
+                        "cancel_outage_key": cancel_outage_key,
+                        "remote_id": dev.remote_id,
+                        "topic": dev.topic,
+                        "flight_date": dev.current_flight_date or format_date(end_wall, self.settings.tz),
+                        "flight_no": dev.current_flight_no,
+                        "start_ts": dev.current_flight_start_wall or end_wall,
+                        "end_ts": end_wall,
+                    },
+                )
+            )
+
+        dev.status = "FLIGHT_ENDED"
+        dev.current_flight_end_wall = end_wall
+        dev.current_flight_key = None
+        dev.open_outage_key = None
+        dev.open_lost_wall = None
+        dev.open_detected_wall = None
+        dev.cur_mqtt_hz = 0.0
+        dev.cur_bytes_per_sec = 0.0
+        dev.cur_mav_fps = 0.0
+        dev.cur_att_hz = 0.0
+        dev.cur_max_gap_ms = 0.0
+
     def handle_packet(
         self,
         topic: str,
@@ -176,6 +271,7 @@ class MqttSignalTracker:
         remote_id = extract_remote_id(topic)
         frames, att_frames, _hb_frames, sysid = inspect_mavlink_payload(payload)
         plen = len(payload)
+        flight_end_ms = float(self.settings.flight_end_timeout_sec) * 1000.0
 
         with self._lock:
             dev = self._devices.get(remote_id)
@@ -190,66 +286,80 @@ class MqttSignalTracker:
                 )
                 self._devices[remote_id] = dev
                 self._write_queue.put(("log_seen", (remote_id, topic, now_wall)))
+                self._start_new_flight_locked(dev, topic, now_wall)
                 need_persist = True
-            elif dev.status == "OFFLINE":
+            elif dev.status in ("OFFLINE", "FLIGHT_ENDED"):
                 dev.topic = topic
                 dev.status = "ONLINE"
                 self._write_queue.put(("log_seen", (remote_id, topic, now_wall)))
+                self._start_new_flight_locked(dev, topic, now_wall)
                 need_persist = True
             else:
                 need_persist = False
                 dev.topic = topic
                 gap_ms = max(0.0, (now_mono - dev.last_rx_mono) * 1000.0)
-                if gap_ms > dev.win_max_gap_ms:
-                    dev.win_max_gap_ms = gap_ms
-                if gap_ms > dev.max_gap_ms:
-                    dev.max_gap_ms = gap_ms
 
-                if dev.status == "LOST":
-                    lost_wall = dev.open_lost_wall if dev.open_lost_wall is not None else dev.last_rx_wall
-                    det_wall = dev.open_detected_wall if dev.open_detected_wall is not None else now_wall
-                    outage_key = dev.open_outage_key
+                if dev.total_packets > 0 and gap_ms >= flight_end_ms:
+                    # Silence exceeded flight_end_timeout_sec: close previous flight and start a new one.
+                    self._end_active_flight_locked(dev, dev.last_rx_wall, cancel_outage=True)
                     dev.status = "ONLINE"
-                    dev.last_recovered_wall = now_wall
-                    dev.total_downtime_ms += gap_ms
-                    dev.open_outage_key = None
-                    dev.open_lost_wall = None
-                    dev.open_detected_wall = None
-                    self._write_queue.put(
-                        (
-                            "close_outage",
-                            {
-                                "outage_key": outage_key,
-                                "remote_id": remote_id,
-                                "topic": topic,
-                                "lost_at_ts": lost_wall,
-                                "detected_at_ts": det_wall,
-                                "recovered_at_ts": now_wall,
-                                "duration_ms": gap_ms,
-                            },
-                        )
-                    )
+                    self._start_new_flight_locked(dev, topic, now_wall)
                     need_persist = True
-                elif dev.total_packets > 0 and gap_ms >= float(self.settings.loss_timeout_ms):
-                    dev.total_outages += 1
-                    dev.last_lost_wall = dev.last_rx_wall
-                    dev.last_recovered_wall = now_wall
-                    dev.total_downtime_ms += gap_ms
-                    self._write_queue.put(
-                        (
-                            "close_outage",
-                            {
-                                "outage_key": None,
-                                "remote_id": remote_id,
-                                "topic": topic,
-                                "lost_at_ts": dev.last_rx_wall,
-                                "detected_at_ts": now_wall,
-                                "recovered_at_ts": now_wall,
-                                "duration_ms": gap_ms,
-                            },
+                else:
+                    if gap_ms > dev.win_max_gap_ms:
+                        dev.win_max_gap_ms = gap_ms
+                    if gap_ms > dev.max_gap_ms:
+                        dev.max_gap_ms = gap_ms
+
+                    if dev.status == "LOST":
+                        lost_wall = dev.open_lost_wall if dev.open_lost_wall is not None else dev.last_rx_wall
+                        det_wall = dev.open_detected_wall if dev.open_detected_wall is not None else now_wall
+                        outage_key = dev.open_outage_key
+                        fkey = dev.current_flight_key
+                        dev.status = "ONLINE"
+                        dev.last_recovered_wall = now_wall
+                        dev.total_downtime_ms += gap_ms
+                        dev.open_outage_key = None
+                        dev.open_lost_wall = None
+                        dev.open_detected_wall = None
+                        self._write_queue.put(
+                            (
+                                "close_outage",
+                                {
+                                    "outage_key": outage_key,
+                                    "flight_key": fkey,
+                                    "remote_id": remote_id,
+                                    "topic": topic,
+                                    "lost_at_ts": lost_wall,
+                                    "detected_at_ts": det_wall,
+                                    "recovered_at_ts": now_wall,
+                                    "duration_ms": gap_ms,
+                                },
+                            )
                         )
-                    )
-                    need_persist = True
+                        need_persist = True
+                    elif dev.total_packets > 0 and gap_ms >= float(self.settings.loss_timeout_ms):
+                        dev.total_outages += 1
+                        dev.prev_lost_wall = dev.last_lost_wall
+                        dev.last_lost_wall = dev.last_rx_wall
+                        dev.last_recovered_wall = now_wall
+                        dev.total_downtime_ms += gap_ms
+                        self._write_queue.put(
+                            (
+                                "close_outage",
+                                {
+                                    "outage_key": None,
+                                    "flight_key": dev.current_flight_key,
+                                    "remote_id": remote_id,
+                                    "topic": topic,
+                                    "lost_at_ts": dev.last_rx_wall,
+                                    "detected_at_ts": now_wall,
+                                    "recovered_at_ts": now_wall,
+                                    "duration_ms": gap_ms,
+                                },
+                            )
+                        )
+                        need_persist = True
 
             dev.last_rx_wall = now_wall
             dev.last_rx_mono = now_mono
@@ -277,6 +387,7 @@ class MqttSignalTracker:
         now_mono = time.monotonic() if now_mono is None else now_mono
         now_wall = time.time() if now_wall is None else now_wall
         threshold_s = self.settings.loss_timeout_ms / 1000.0
+        flight_end_s = float(self.settings.flight_end_timeout_sec)
         dt_s = max(0.1, sample_dt_s)
 
         samples_to_store: List[Dict[str, Any]] = []
@@ -285,11 +396,18 @@ class MqttSignalTracker:
             for dev in self._devices.values():
                 elapsed_s = now_mono - dev.last_rx_mono
                 persisted_this_tick = False
-                if dev.status == "ONLINE" and dev.total_packets > 0 and elapsed_s >= threshold_s:
+
+                if dev.status in ("ONLINE", "LOST") and dev.total_packets > 0 and elapsed_s >= flight_end_s:
+                    # Exceeded 2 minutes of silence: treat as flight ended rather than a signal outage.
+                    self._end_active_flight_locked(dev, dev.last_rx_wall, cancel_outage=True)
+                    self._write_queue.put(("upsert_device", self._device_row_dict(dev)))
+                    persisted_this_tick = True
+                elif dev.status == "ONLINE" and dev.total_packets > 0 and elapsed_s >= threshold_s:
                     outage_key = self._next_outage_key
                     self._next_outage_key += 1
                     dev.status = "LOST"
                     dev.total_outages += 1
+                    dev.prev_lost_wall = dev.last_lost_wall
                     dev.last_lost_wall = dev.last_rx_wall
                     dev.open_lost_wall = dev.last_rx_wall
                     dev.open_detected_wall = now_wall
@@ -299,6 +417,7 @@ class MqttSignalTracker:
                             "open_outage",
                             {
                                 "outage_key": outage_key,
+                                "flight_key": dev.current_flight_key,
                                 "remote_id": dev.remote_id,
                                 "topic": dev.topic,
                                 "lost_at_ts": dev.last_rx_wall,
@@ -310,7 +429,7 @@ class MqttSignalTracker:
                     self._write_queue.put(("upsert_device", self._device_row_dict(dev)))
                     persisted_this_tick = True
 
-                if sample_now and dev.status != "OFFLINE":
+                if sample_now and dev.status in ("ONLINE", "LOST"):
                     dev.cur_mqtt_hz = round(dev.win_pkts / dt_s, 2)
                     dev.cur_bytes_per_sec = round(dev.win_bytes / dt_s, 1)
                     dev.cur_mav_fps = round(dev.win_mav_frames / dt_s, 2)
@@ -346,18 +465,46 @@ class MqttSignalTracker:
         if op == "log_seen":
             remote_id, topic, ts = data
             self.storage.write_log_line("SEEN", remote_id, topic, {"ts": ts})
+        elif op == "start_flight":
+            fdb_id = self.storage.start_flight(
+                data["remote_id"],
+                data["topic"],
+                data["flight_date"],
+                data["flight_no"],
+                data["start_ts"],
+            )
+            self._flight_db_ids[data["flight_key"]] = fdb_id
+        elif op == "end_flight":
+            fdb_id = self._flight_db_ids.pop(data["flight_key"], None)
+            cancel_okey = data.get("cancel_outage_key")
+            cancel_db_id = self._open_db_ids.pop(cancel_okey, None) if cancel_okey is not None else None
+            self.storage.end_flight(
+                fdb_id,
+                data["remote_id"],
+                data["topic"],
+                data["flight_date"],
+                data["flight_no"],
+                data["start_ts"],
+                data["end_ts"],
+                cancel_outage_db_id=cancel_db_id,
+            )
         elif op == "open_outage":
+            fkey = data.get("flight_key")
+            flight_id = self._flight_db_ids.get(fkey) if fkey is not None else None
             db_id = self.storage.open_outage(
                 data["remote_id"],
                 data["topic"],
                 data["lost_at_ts"],
                 data["detected_at_ts"],
                 data["threshold_ms"],
+                flight_id=flight_id,
             )
             self._open_db_ids[data["outage_key"]] = db_id
         elif op == "close_outage":
             key = data["outage_key"]
             db_id = self._open_db_ids.pop(key, None) if key is not None else None
+            fkey = data.get("flight_key")
+            flight_id = self._flight_db_ids.get(fkey) if fkey is not None else None
             self.storage.close_outage(
                 db_id,
                 data["remote_id"],
@@ -366,6 +513,7 @@ class MqttSignalTracker:
                 data["detected_at_ts"],
                 data["recovered_at_ts"],
                 data["duration_ms"],
+                flight_id=flight_id,
             )
         elif op == "upsert_device":
             self.storage.upsert_device(data)
@@ -449,7 +597,7 @@ class MqttSignalTracker:
         with self._lock:
             for rid in sorted(self._devices.keys()):
                 dev = self._devices[rid]
-                silence_ms = 0.0 if dev.status == "OFFLINE" else max(0.0, (now_mono - dev.last_rx_mono) * 1000.0)
+                silence_ms = 0.0 if dev.status in ("OFFLINE", "FLIGHT_ENDED") else max(0.0, (now_mono - dev.last_rx_mono) * 1000.0)
                 cur_outage_ms = 0.0
                 if dev.status == "LOST":
                     cur_outage_ms = max(0.0, (now_wall - (dev.open_lost_wall or dev.last_rx_wall)) * 1000.0)
@@ -459,6 +607,10 @@ class MqttSignalTracker:
                         "topic": dev.topic,
                         "status": dev.status,
                         "last_sysid": dev.last_sysid,
+                        "current_flight_no": dev.current_flight_no,
+                        "current_flight_date": dev.current_flight_date,
+                        "current_flight_start_local": format_ts(dev.current_flight_start_wall, tz),
+                        "current_flight_end_local": format_ts(dev.current_flight_end_wall, tz),
                         "mqtt_hz": dev.cur_mqtt_hz,
                         "bytes_per_sec": dev.cur_bytes_per_sec,
                         "mav_fps": dev.cur_mav_fps,
@@ -487,6 +639,7 @@ class MqttSignalTracker:
             "mqtt_error": self._last_mqtt_error,
             "mqtt_topic": self.settings.mqtt_topic,
             "loss_timeout_ms": self.settings.loss_timeout_ms,
+            "flight_end_timeout_sec": self.settings.flight_end_timeout_sec,
             "device_count": len(devices_out),
             "online_count": sum(1 for d in devices_out if d["status"] == "ONLINE"),
             "lost_count": sum(1 for d in devices_out if d["status"] == "LOST"),

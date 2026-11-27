@@ -11,6 +11,7 @@ class Settings:
     mqtt_pass: str
     mqtt_topic: str
     loss_timeout_ms: int
+    flight_end_timeout_sec: int
     watcher_interval_ms: int
     tz_offset_hours: int
     retention_days: int
@@ -33,6 +34,7 @@ def load_settings() -> Settings:
         mqtt_pass=os.getenv("MQTT_PASS", "pilot123"),
         mqtt_topic=os.getenv("MQTT_TOPIC", "p3000m/c2/+/tx"),
         loss_timeout_ms=max(50, int(os.getenv("LOSS_TIMEOUT_MS", "250"))),
+        flight_end_timeout_sec=max(5, int(os.getenv("FLIGHT_END_TIMEOUT_SEC", "120"))),
         watcher_interval_ms=max(5, int(os.getenv("WATCHER_INTERVAL_MS", "20"))),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "7")),
         retention_days=max(1, int(os.getenv("RETENTION_DAYS", "30"))),

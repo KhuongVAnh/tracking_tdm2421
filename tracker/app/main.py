@@ -63,6 +63,19 @@ def _validate_range(start_ts: Optional[float], end_ts: Optional[float]) -> None:
         raise HTTPException(status_code=400, detail="start_ts must be <= end_ts")
 
 
+@app.get("/api/flights")
+def api_flights(
+    flight_date: Optional[str] = Query(default=None),
+    remote_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=300, ge=1, le=1000),
+):
+    return storage.query_flights(
+        flight_date=flight_date or None,
+        remote_id=remote_id or None,
+        limit=limit,
+    )
+
+
 @app.get("/api/events")
 def api_events(
     remote_id: Optional[str] = Query(default=None),
@@ -70,6 +83,7 @@ def api_events(
     status: Optional[str] = Query(default=None),
     start_ts: Optional[float] = Query(default=None),
     end_ts: Optional[float] = Query(default=None),
+    flight_id: Optional[int] = Query(default=None, ge=1),
     limit: int = Query(default=250, ge=1, le=2000),
 ):
     _validate_range(start_ts, end_ts)
@@ -82,6 +96,7 @@ def api_events(
             status=st,
             start_ts=start_ts,
             end_ts=end_ts,
+            flight_id=flight_id,
             limit=limit,
         ),
         "summary": storage.query_outage_summary(
@@ -90,28 +105,43 @@ def api_events(
             status=st,
             start_ts=start_ts,
             end_ts=end_ts,
+            flight_id=flight_id,
         ),
     }
 
 
 @app.get("/api/timeseries")
 def api_timeseries(
-    remote_id: str = Query(...),
+    remote_id: Optional[str] = Query(default=None),
     window_seconds: int = Query(default=300, ge=30, le=86400),
     max_points: int = Query(default=900, ge=60, le=3000),
     start_ts: Optional[float] = Query(default=None),
     end_ts: Optional[float] = Query(default=None),
+    flight_id: Optional[int] = Query(default=None, ge=1),
 ):
-    _validate_range(start_ts, end_ts)
     assert tracker is not None
+    eff_rid = remote_id
+    eff_start = start_ts
+    eff_end = end_ts
+    if flight_id is not None:
+        flight = storage.get_flight(flight_id)
+        if flight is None:
+            raise HTTPException(status_code=404, detail="Flight not found")
+        eff_rid = flight["remote_id"]
+        eff_start = flight["start_ts"]
+        eff_end = flight["end_ts"]
+    if not eff_rid:
+        raise HTTPException(status_code=400, detail="remote_id or flight_id is required")
+    _validate_range(eff_start, eff_end)
     return {
-        "remote_id": remote_id,
+        "remote_id": eff_rid,
+        "flight_id": flight_id,
         "samples": tracker.get_timeseries(
-            remote_id,
+            eff_rid,
             window_seconds,
             max_points=max_points,
-            start_ts=start_ts,
-            end_ts=end_ts,
+            start_ts=eff_start,
+            end_ts=eff_end,
         ),
     }
 
@@ -123,6 +153,7 @@ def api_export_csv(
     status: Optional[str] = Query(default=None),
     start_ts: Optional[float] = Query(default=None),
     end_ts: Optional[float] = Query(default=None),
+    flight_id: Optional[int] = Query(default=None, ge=1),
 ):
     _validate_range(start_ts, end_ts)
     csv_text = storage.export_outages_csv(
@@ -131,6 +162,7 @@ def api_export_csv(
         status=status or None,
         start_ts=start_ts,
         end_ts=end_ts,
+        flight_id=flight_id,
     )
     return Response(
         content=csv_text,

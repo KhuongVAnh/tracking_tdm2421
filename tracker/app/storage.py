@@ -28,6 +28,10 @@ def format_ts(ts: Optional[float], tz: timezone) -> Optional[str]:
     return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{int(dt.microsecond / 1000):03d}"
 
 
+def format_date(ts: float, tz: timezone) -> str:
+    return datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d")
+
+
 class TrackerStorage:
     """SQLite (WAL) + rotating plain-text/JSONL event log storage."""
 
@@ -92,10 +96,25 @@ class TrackerStorage:
                     last_sysid INTEGER
                 );
 
+                CREATE TABLE IF NOT EXISTS flights (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    remote_id TEXT NOT NULL,
+                    flight_date TEXT NOT NULL,
+                    flight_no INTEGER NOT NULL,
+                    start_ts REAL NOT NULL,
+                    end_ts REAL,
+                    status TEXT NOT NULL,
+                    note TEXT DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_flights_date_rid
+                    ON flights(flight_date DESC, remote_id, flight_no ASC);
+
                 CREATE TABLE IF NOT EXISTS outages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     remote_id TEXT NOT NULL,
                     topic TEXT NOT NULL,
+                    flight_id INTEGER,
                     lost_at_ts REAL NOT NULL,
                     detected_at_ts REAL NOT NULL,
                     recovered_at_ts REAL,
@@ -128,6 +147,11 @@ class TrackerStorage:
                     ON rate_samples(remote_id, ts DESC);
                 """
             )
+            # Safe migration for pre-existing databases lacking outages.flight_id
+            cols = {row[1] for row in cur.execute("PRAGMA table_info(outages)").fetchall()}
+            if "flight_id" not in cols:
+                cur.execute("ALTER TABLE outages ADD COLUMN flight_id INTEGER;")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_outages_flight ON outages(flight_id);")
             self._conn.commit()
 
     def close_stale_open_outages_on_boot(self, boot_ts: float) -> int:
@@ -145,7 +169,20 @@ class TrackerStorage:
                 (boot_ts, boot_ts),
             )
             self._conn.execute(
-                "UPDATE devices SET status = 'OFFLINE' WHERE status IN ('ONLINE', 'LOST')"
+                """
+                UPDATE flights
+                SET status = 'INTERRUPTED',
+                    end_ts = COALESCE(
+                        (SELECT last_packet_ts FROM devices WHERE devices.remote_id = flights.remote_id),
+                        ?
+                    ),
+                    note = 'Tracker restarted'
+                WHERE status = 'ACTIVE'
+                """,
+                (boot_ts,),
+            )
+            self._conn.execute(
+                "UPDATE devices SET status = 'OFFLINE' WHERE status IN ('ONLINE', 'LOST', 'FLIGHT_ENDED')"
             )
             self._conn.commit()
             return cur.rowcount
@@ -215,6 +252,19 @@ class TrackerStorage:
                 f"duration_ms={payload.get('duration_ms', 0):.1f} "
                 f"severity={payload.get('severity')}"
             )
+        elif event_type == "FLIGHT_START":
+            text_line = (
+                f"[{ts_str}] [FLIGHT_START] remote_id={remote_id} "
+                f"date={payload.get('flight_date')} flight_no=#{payload.get('flight_no')}"
+            )
+        elif event_type == "FLIGHT_END":
+            text_line = (
+                f"[{ts_str}] [FLIGHT_END] remote_id={remote_id} "
+                f"date={payload.get('flight_date')} flight_no=#{payload.get('flight_no')} "
+                f"start={format_ts(payload.get('start_ts'), self.tz)} "
+                f"end={format_ts(payload.get('end_ts'), self.tz)} "
+                f"duration_s={payload.get('duration_sec', 0):.1f}"
+            )
         else:
             text_line = f"[{ts_str}] [{event_type}] remote_id={remote_id} topic={topic}"
 
@@ -229,14 +279,165 @@ class TrackerStorage:
         self._text_logger.info(text_line)
         self._jsonl_logger.info(json.dumps(record, ensure_ascii=False))
 
-    def open_outage(self, remote_id: str, topic: str, lost_at_ts: float, detected_at_ts: float, threshold_ms: int) -> int:
+    def get_next_flight_no(self, remote_id: str, flight_date: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(flight_no), 0) AS max_no FROM flights WHERE remote_id = ? AND flight_date = ?",
+                (remote_id, flight_date),
+            ).fetchone()
+            return int(row["max_no"]) + 1 if row is not None else 1
+
+    def start_flight(
+        self,
+        remote_id: str,
+        topic: str,
+        flight_date: str,
+        flight_no: int,
+        start_ts: float,
+    ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 """
-                INSERT INTO outages (remote_id, topic, lost_at_ts, detected_at_ts, status, severity)
-                VALUES (?, ?, ?, ?, 'OPEN', 'OPEN')
+                INSERT INTO flights (remote_id, flight_date, flight_no, start_ts, status)
+                VALUES (?, ?, ?, ?, 'ACTIVE')
                 """,
-                (remote_id, topic, lost_at_ts, detected_at_ts),
+                (remote_id, flight_date, flight_no, start_ts),
+            )
+            self._conn.commit()
+            flight_db_id = int(cur.lastrowid)
+
+        self.write_log_line(
+            "FLIGHT_START",
+            remote_id,
+            topic,
+            {
+                "ts": start_ts,
+                "flight_id": flight_db_id,
+                "flight_date": flight_date,
+                "flight_no": flight_no,
+            },
+        )
+        return flight_db_id
+
+    def end_flight(
+        self,
+        flight_db_id: Optional[int],
+        remote_id: str,
+        topic: str,
+        flight_date: str,
+        flight_no: int,
+        start_ts: float,
+        end_ts: float,
+        cancel_outage_db_id: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            if cancel_outage_db_id is not None:
+                self._conn.execute(
+                    "DELETE FROM outages WHERE id = ? AND status = 'OPEN'",
+                    (cancel_outage_db_id,),
+                )
+            if flight_db_id is not None:
+                self._conn.execute(
+                    "UPDATE flights SET end_ts = ?, status = 'ENDED' WHERE id = ?",
+                    (end_ts, flight_db_id),
+                )
+            self._conn.commit()
+
+        self.write_log_line(
+            "FLIGHT_END",
+            remote_id,
+            topic,
+            {
+                "ts": end_ts,
+                "flight_id": flight_db_id,
+                "flight_date": flight_date,
+                "flight_no": flight_no,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "duration_sec": max(0.0, end_ts - start_ts),
+            },
+        )
+
+    def get_flight(self, flight_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM flights WHERE id = ?", (flight_id,)).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+        now = time.time()
+        end_eff = item["end_ts"] if item["end_ts"] is not None else now
+        item["duration_sec"] = round(max(0.0, end_eff - item["start_ts"]), 1)
+        item["start_local"] = format_ts(item["start_ts"], self.tz)
+        item["end_local"] = format_ts(item["end_ts"], self.tz)
+        return item
+
+    def query_flights(
+        self,
+        flight_date: Optional[str] = None,
+        remote_id: Optional[str] = None,
+        limit: int = 300,
+    ) -> Dict[str, Any]:
+        clauses = []
+        params: List[Any] = []
+        if flight_date:
+            clauses.append("f.flight_date = ?")
+            params.append(flight_date)
+        if remote_id:
+            clauses.append("f.remote_id = ?")
+            params.append(remote_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT
+                f.*,
+                COUNT(o.id) AS outage_count,
+                COALESCE(SUM(o.duration_ms), 0.0) AS downtime_ms
+            FROM flights f
+            LEFT JOIN outages o ON o.flight_id = f.id
+            {where}
+            GROUP BY f.id
+            ORDER BY f.flight_date DESC, f.start_ts DESC, f.id DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(limit, 1000)))
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            date_rows = self._conn.execute(
+                "SELECT DISTINCT flight_date FROM flights ORDER BY flight_date DESC LIMIT 90"
+            ).fetchall()
+
+        flights: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            end_eff = item["end_ts"] if item["end_ts"] is not None else now
+            item["duration_sec"] = round(max(0.0, end_eff - item["start_ts"]), 1)
+            item["downtime_ms"] = round(float(item["downtime_ms"] or 0.0), 1)
+            item["start_local"] = format_ts(item["start_ts"], self.tz)
+            item["end_local"] = format_ts(item["end_ts"], self.tz)
+            flights.append(item)
+
+        dates = [d["flight_date"] for d in date_rows]
+        today_str = format_date(now, self.tz)
+        if today_str not in dates:
+            dates.insert(0, today_str)
+        return {"dates": dates, "flights": flights}
+
+    def open_outage(
+        self,
+        remote_id: str,
+        topic: str,
+        lost_at_ts: float,
+        detected_at_ts: float,
+        threshold_ms: int,
+        flight_id: Optional[int] = None,
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO outages (remote_id, topic, flight_id, lost_at_ts, detected_at_ts, status, severity)
+                VALUES (?, ?, ?, ?, ?, 'OPEN', 'OPEN')
+                """,
+                (remote_id, topic, flight_id, lost_at_ts, detected_at_ts),
             )
             self._conn.commit()
             outage_id = int(cur.lastrowid)
@@ -248,6 +449,7 @@ class TrackerStorage:
             {
                 "ts": detected_at_ts,
                 "outage_id": outage_id,
+                "flight_id": flight_id,
                 "lost_at_ts": lost_at_ts,
                 "lost_at_local": format_ts(lost_at_ts, self.tz),
                 "threshold_ms": threshold_ms,
@@ -264,6 +466,7 @@ class TrackerStorage:
         detected_at_ts: float,
         recovered_at_ts: float,
         duration_ms: float,
+        flight_id: Optional[int] = None,
     ) -> int:
         severity = classify_severity(duration_ms)
         with self._lock:
@@ -282,11 +485,11 @@ class TrackerStorage:
                 cur = self._conn.execute(
                     """
                     INSERT INTO outages (
-                        remote_id, topic, lost_at_ts, detected_at_ts,
+                        remote_id, topic, flight_id, lost_at_ts, detected_at_ts,
                         recovered_at_ts, duration_ms, status, severity
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'CLOSED', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?)
                     """,
-                    (remote_id, topic, lost_at_ts, detected_at_ts, recovered_at_ts, duration_ms, severity),
+                    (remote_id, topic, flight_id, lost_at_ts, detected_at_ts, recovered_at_ts, duration_ms, severity),
                 )
                 outage_id = int(cur.lastrowid)
             self._conn.commit()
@@ -298,6 +501,7 @@ class TrackerStorage:
             {
                 "ts": recovered_at_ts,
                 "outage_id": outage_id,
+                "flight_id": flight_id,
                 "lost_at_ts": lost_at_ts,
                 "lost_at_local": format_ts(lost_at_ts, self.tz),
                 "recovered_at_ts": recovered_at_ts,
@@ -339,6 +543,7 @@ class TrackerStorage:
         with self._lock:
             self._conn.execute("DELETE FROM rate_samples WHERE ts < ?", (cutoff,))
             self._conn.execute("DELETE FROM outages WHERE status != 'OPEN' AND lost_at_ts < ?", (cutoff,))
+            self._conn.execute("DELETE FROM flights WHERE status != 'ACTIVE' AND start_ts < ?", (cutoff,))
             self._conn.commit()
 
     @staticmethod
@@ -348,9 +553,13 @@ class TrackerStorage:
         status: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
+        flight_id: Optional[int] = None,
     ) -> tuple[str, List[Any]]:
         clauses = []
         params: List[Any] = []
+        if flight_id is not None:
+            clauses.append("flight_id = ?")
+            params.append(flight_id)
         if remote_id:
             clauses.append("remote_id = ?")
             params.append(remote_id)
@@ -376,6 +585,7 @@ class TrackerStorage:
         status: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
+        flight_id: Optional[int] = None,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
         where, params = self._build_outage_where(
@@ -384,6 +594,7 @@ class TrackerStorage:
             status=status,
             start_ts=start_ts,
             end_ts=end_ts,
+            flight_id=flight_id,
         )
         sql = f"SELECT * FROM outages {where} ORDER BY lost_at_ts DESC, id DESC LIMIT ?"
         params.append(max(1, min(limit, 5000)))
@@ -412,6 +623,7 @@ class TrackerStorage:
         status: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
+        flight_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         where, params = self._build_outage_where(
             remote_id=remote_id,
@@ -419,6 +631,7 @@ class TrackerStorage:
             status=status,
             start_ts=start_ts,
             end_ts=end_ts,
+            flight_id=flight_id,
         )
         sql = f"SELECT status, severity, lost_at_ts, duration_ms FROM outages {where}"
         now = time.time()
@@ -536,6 +749,7 @@ class TrackerStorage:
         status: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
+        flight_id: Optional[int] = None,
     ) -> str:
         rows = self.query_outages(
             remote_id=remote_id,
@@ -543,6 +757,7 @@ class TrackerStorage:
             status=status,
             start_ts=start_ts,
             end_ts=end_ts,
+            flight_id=flight_id,
             limit=5000,
         )
         buf = io.StringIO()

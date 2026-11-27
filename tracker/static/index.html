@@ -229,6 +229,7 @@
       animation: pulse 1.3s ease-in-out infinite;
     }
     .badge-offline { background: var(--gray-bg); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+    .badge-ended { background: var(--blue-bg); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
     .badge-micro { background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
     .badge-outage { background: var(--orange-bg); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
     .badge-reboot { background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
@@ -298,7 +299,7 @@
       font-weight: 600;
       color: var(--muted);
     }
-    select, input[type="datetime-local"], button.ctrl, a.btn {
+    select, input[type="date"], input[type="datetime-local"], button.ctrl, a.btn {
       min-height: 36px;
       background: var(--panel-2);
       color: var(--text);
@@ -315,7 +316,7 @@
       gap: 6px;
       transition: border-color 0.15s ease, background-color 0.15s ease;
     }
-    input[type="datetime-local"] {
+    input[type="date"], input[type="datetime-local"] {
       width: 100%;
       cursor: text;
       color-scheme: dark;
@@ -325,9 +326,22 @@
     select { width: 100%; }
     .controls select { width: auto; }
     select:disabled { opacity: 0.5; cursor: not-allowed; }
-    select:hover:not(:disabled), input[type="datetime-local"]:hover, button.ctrl:hover, a.btn:hover {
+    select:hover:not(:disabled), input[type="date"]:hover, input[type="datetime-local"]:hover, button.ctrl:hover, a.btn:hover {
       border-color: var(--blue);
       background: #21304b;
+    }
+    .flight-banner {
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 8px;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      display: none;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
     }
     button.ctrl.active {
       background: #1d4ed8;
@@ -452,7 +466,7 @@
       .container { padding: 12px; }
       .cards { grid-template-columns: 1fr; }
       .stats-grid { grid-template-columns: repeat(2, 1fr); }
-      select, input[type="datetime-local"], button.ctrl, a.btn { min-height: 44px; }
+      select, input[type="date"], input[type="datetime-local"], button.ctrl, a.btn { min-height: 44px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -528,12 +542,12 @@
 
     <section class="panel" aria-labelledby="sec_events">
       <div class="section-head">
-        <h2 id="sec_events">Bộ lọc Remote ID &amp; Ngày giờ (UTC+7) — Lịch sử mất tín hiệu</h2>
+        <h2 id="sec_events">Bộ lọc Chuyến bay, Ngày giờ (UTC+7) &amp; Remote ID</h2>
         <div class="controls">
+          <button class="ctrl" type="button" onclick="applyTodayDate()">Hôm nay</button>
+          <button class="ctrl" type="button" onclick="clearAllTimeFilters()">Mọi ngày / Xóa lọc</button>
           <button class="ctrl" type="button" onclick="applyQuickRange(900)">15 phút qua</button>
           <button class="ctrl" type="button" onclick="applyQuickRange(3600)">1 giờ qua</button>
-          <button class="ctrl" type="button" onclick="applyTodayRange()">Hôm nay</button>
-          <button class="ctrl" type="button" onclick="clearDateRange()">Xóa lọc ngày</button>
           <a class="btn" id="btn_csv" href="/api/export.csv">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>Tải CSV</span>
@@ -550,6 +564,16 @@
           <label for="flt_rid">Remote ID</label>
           <select id="flt_rid" onchange="onFilterRidChange()">
             <option value="">Tất cả Remote ID</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="flt_date">Ngày bay (UTC+7)</label>
+          <input id="flt_date" type="date" onchange="onFlightDateChange()" />
+        </div>
+        <div class="field">
+          <label for="flt_flight">Chuyến bay (reset #1 mỗi ngày)</label>
+          <select id="flt_flight" onchange="onFlightSelectChange()">
+            <option value="">Tất cả chuyến bay</option>
           </select>
         </div>
         <div class="field">
@@ -580,6 +604,7 @@
         </div>
       </div>
       <div class="err-msg" id="flt_err" role="alert"></div>
+      <div class="flight-banner" id="flight_banner" aria-live="polite"></div>
 
       <div class="summary-strip" aria-live="polite">
         <div class="summary-item"><div class="k">Tổng số lần mất</div><div class="v" id="sum_total">0</div></div>
@@ -617,6 +642,8 @@
     let selectedRid = "";
     let lastSamples = [];
     let lastStatus = null;
+    let flightsCache = [];
+    let flightDateInitialized = false;
     let hoverIdx = -1;
     let lastFetchOkAt = 0;
 
@@ -701,6 +728,8 @@
       selectedRid = rid;
       document.getElementById("chart_rid").value = rid;
       document.getElementById("chart_rid_label").textContent = rid;
+      document.getElementById("flt_flight").value = "";
+      syncFlightBanner();
       renderCards(lastStatus ? lastStatus.devices : []);
       loadTimeseries();
     }
@@ -708,6 +737,8 @@
     function onChartSelect() {
       selectedRid = document.getElementById("chart_rid").value;
       document.getElementById("chart_rid_label").textContent = selectedRid || "-";
+      document.getElementById("flt_flight").value = "";
+      syncFlightBanner();
       renderCards(lastStatus ? lastStatus.devices : []);
       loadTimeseries();
     }
@@ -724,14 +755,21 @@
       box.innerHTML = devices.map(d => {
         const isLost = d.status === "LOST";
         const isOnline = d.status === "ONLINE";
+        const isEnded = d.status === "FLIGHT_ENDED";
         const isSelected = d.remote_id === selectedRid;
-        const badgeCls = isOnline ? "badge-online" : (isLost ? "badge-lost" : "badge-offline");
+        const badgeCls = isOnline ? "badge-online" : (isLost ? "badge-lost" : (isEnded ? "badge-ended" : "badge-offline"));
+        const badgeTxt = isEnded ? "KẾT THÚC BAY" : d.status;
         const cardCls = `card${isSelected ? " selected" : ""}${isLost ? " lost" : ""}`;
         const outageText = isLost
           ? `<span style="color:#fca5a5;font-weight:700">Đang mất: ${fmtDur(d.current_outage_ms)}</span>`
-          : (d.status === "OFFLINE"
-              ? `<span>Chờ gói mới sau restart</span>`
-              : `<span>Im lặng: ${fmtDur(d.silence_ms)}</span>`);
+          : (isEnded
+              ? `<span>Đã kết thúc chuyến bay</span>`
+              : (d.status === "OFFLINE"
+                  ? `<span>Chờ gói mới sau restart</span>`
+                  : `<span>Im lặng: ${fmtDur(d.silence_ms)}</span>`));
+        const flightLine = d.current_flight_no > 0
+          ? `Chuyến #${d.current_flight_no} (${esc(d.current_flight_date || "")}): ${esc((d.current_flight_start_local || "-").slice(11, 19))} &rarr; ${esc(d.current_flight_end_local ? d.current_flight_end_local.slice(11, 19) : "Đang bay")}`
+          : "Chưa có chuyến bay";
         return `
           <button type="button" class="${cardCls}" data-rid="${esc(d.remote_id)}" aria-pressed="${isSelected ? "true" : "false"}" onclick="selectDevice('${esc(d.remote_id)}')">
             <div class="card-top">
@@ -739,7 +777,7 @@
                 <div class="rid-name">${esc(d.remote_id)}</div>
                 <div class="topic-text">${esc(d.topic)}</div>
               </div>
-              <span class="badge ${badgeCls}">${esc(d.status)}</span>
+              <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>
             </div>
             <div class="stats-grid">
               <div class="stat-box"><div class="stat-label">MQTT Hz</div><div class="stat-val">${Number(d.mqtt_hz).toFixed(1)} Hz</div></div>
@@ -751,8 +789,8 @@
             </div>
             <div class="card-foot">
               <div>${outageText} &middot; Tổng gói: <span class="num">${d.total_packets}</span></div>
+              <div class="mono">${flightLine}</div>
               <div class="mono">Gói cuối: ${esc(d.last_packet_local || "-")}</div>
-              <div class="mono">Mất gần nhất: ${esc(d.last_lost_local || "-")} &rarr; ${esc(d.last_recovered_local || "-")}</div>
             </div>
           </button>
         `;
@@ -794,11 +832,27 @@
              `T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
     }
 
+    function todayUtc7DateStr() {
+      const tzH = lastStatus && Number.isFinite(Number(lastStatus.tz_offset_hours))
+        ? Number(lastStatus.tz_offset_hours) : 7;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const localDay = new Date((nowSec + tzH * 3600) * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${localDay.getUTCFullYear()}-${pad(localDay.getUTCMonth() + 1)}-${pad(localDay.getUTCDate())}`;
+    }
+
+    function getSelectedFlight() {
+      const fid = document.getElementById("flt_flight").value;
+      if (!fid) return null;
+      return flightsCache.find(f => String(f.id) === String(fid)) || null;
+    }
+
     function getActiveTimeRange() {
       const startVal = document.getElementById("flt_start").value;
       const endVal = document.getElementById("flt_end").value;
-      const startTs = parseUtc7InputToEpoch(startVal);
-      const endTs = parseUtc7InputToEpoch(endVal);
+      const dateVal = document.getElementById("flt_date").value;
+      let startTs = parseUtc7InputToEpoch(startVal);
+      let endTs = parseUtc7InputToEpoch(endVal);
       const errBox = document.getElementById("flt_err");
       if (startTs !== null && endTs !== null && startTs > endTs) {
         errBox.textContent = "Thời gian bắt đầu không được lớn hơn thời gian kết thúc.";
@@ -806,17 +860,49 @@
         return { startTs: null, endTs: null, invalid: true };
       }
       errBox.style.display = "none";
-      return { startTs, endTs, invalid: false, startVal, endVal };
+      let dayScoped = false;
+      if (startTs === null && endTs === null && dateVal) {
+        startTs = parseUtc7InputToEpoch(`${dateVal}T00:00:00`);
+        endTs = parseUtc7InputToEpoch(`${dateVal}T23:59:59`);
+        if (endTs !== null) endTs += 0.999;
+        dayScoped = true;
+      }
+      return { startTs, endTs, invalid: false, startVal, endVal, dateVal, dayScoped };
+    }
+
+    function syncFlightBanner() {
+      const banner = document.getElementById("flight_banner");
+      const flt = getSelectedFlight();
+      if (!flt) {
+        banner.style.display = "none";
+        banner.innerHTML = "";
+        return;
+      }
+      const stTxt = flt.status === "ACTIVE" ? "ĐANG BAY" : (flt.status === "ENDED" ? "ĐÃ KẾT THÚC" : flt.status);
+      const endTxt = flt.end_local ? flt.end_local : "Đang bay (chưa kết thúc)";
+      banner.style.display = "flex";
+      banner.innerHTML = `
+        <div><b>Chuyến #${flt.flight_no}</b> &middot; Remote ID: <span class="mono">${esc(flt.remote_id)}</span> &middot; Ngày: <span class="mono">${esc(flt.flight_date)}</span></div>
+        <div class="mono">Bắt đầu: <b>${esc(flt.start_local || "-")}</b> &rarr; Kết thúc: <b>${esc(endTxt)}</b></div>
+        <div class="mono">Thời lượng: <b>${fmtDur(flt.duration_sec * 1000)}</b> &middot; Trạng thái: <b>${esc(stTxt)}</b></div>
+      `;
     }
 
     function syncChartRangeBadge() {
-      const { startTs, endTs, startVal, endVal } = getActiveTimeRange();
+      const flt = getSelectedFlight();
+      const range = getActiveTimeRange();
       const winSel = document.getElementById("chart_win");
       const badge = document.getElementById("chart_range_badge");
-      if (startTs !== null || endTs !== null) {
+      if (flt) {
         winSel.disabled = true;
-        const left = startVal ? startVal.replace("T", " ") : "...";
-        const right = endVal ? endVal.replace("T", " ") : "Hiện tại";
+        const sHms = (flt.start_local || "").slice(11, 19);
+        const eHms = flt.end_local ? flt.end_local.slice(11, 19) : "Đang bay";
+        badge.textContent = `Chuyến #${flt.flight_no} (${sHms} → ${eHms})`;
+        badge.className = "badge badge-ended";
+      } else if (!range.dayScoped && (range.startTs !== null || range.endTs !== null)) {
+        winSel.disabled = true;
+        const left = range.startVal ? range.startVal.replace("T", " ") : "...";
+        const right = range.endVal ? range.endVal.replace("T", " ") : "Hiện tại";
         badge.textContent = `${left} → ${right}`;
         badge.className = "badge badge-micro";
       } else {
@@ -827,6 +913,35 @@
       }
     }
 
+    async function loadFlights() {
+      const dateVal = document.getElementById("flt_date").value;
+      const rid = document.getElementById("flt_rid").value;
+      const qs = new URLSearchParams({ limit: "300" });
+      if (dateVal) qs.set("flight_date", dateVal);
+      if (rid) qs.set("remote_id", rid);
+      const r = await fetch("/api/flights?" + qs.toString(), { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      flightsCache = data.flights || [];
+
+      const sel = document.getElementById("flt_flight");
+      const curVal = sel.value;
+      sel.innerHTML = `<option value="">Tất cả chuyến bay (${flightsCache.length})</option>` +
+        flightsCache.map(f => {
+          const sHms = (f.start_local || "").slice(11, 19);
+          const eHms = f.end_local ? f.end_local.slice(11, 19) : "Đang bay";
+          const durTxt = fmtDur(f.duration_sec * 1000);
+          return `<option value="${f.id}">#${f.flight_no} · ${esc(f.remote_id)} · ${sHms}→${eHms} (${durTxt}, ${f.outage_count} mất)</option>`;
+        }).join("");
+      if (curVal && flightsCache.some(f => String(f.id) === String(curVal))) {
+        sel.value = curVal;
+      } else {
+        sel.value = "";
+      }
+      syncFlightBanner();
+      syncChartRangeBadge();
+    }
+
     function onFilterRidChange() {
       const rid = document.getElementById("flt_rid").value;
       if (rid) {
@@ -835,11 +950,42 @@
         document.getElementById("chart_rid_label").textContent = rid;
         renderCards(lastStatus ? lastStatus.devices : []);
       }
+      document.getElementById("flt_flight").value = "";
+      loadFlights().then(() => {
+        loadEvents();
+        loadTimeseries();
+      });
+    }
+
+    function onFlightDateChange() {
+      document.getElementById("flt_flight").value = "";
+      document.getElementById("flt_start").value = "";
+      document.getElementById("flt_end").value = "";
+      loadFlights().then(() => {
+        loadEvents();
+        loadTimeseries();
+      });
+    }
+
+    function onFlightSelectChange() {
+      const flt = getSelectedFlight();
+      if (flt) {
+        selectedRid = flt.remote_id;
+        document.getElementById("chart_rid").value = flt.remote_id;
+        document.getElementById("chart_rid_label").textContent = flt.remote_id;
+        document.getElementById("flt_start").value = "";
+        document.getElementById("flt_end").value = "";
+        renderCards(lastStatus ? lastStatus.devices : []);
+      }
+      syncFlightBanner();
+      syncChartRangeBadge();
       loadEvents();
       loadTimeseries();
     }
 
     function onDateFilterChange() {
+      document.getElementById("flt_flight").value = "";
+      syncFlightBanner();
       syncChartRangeBadge();
       const range = getActiveTimeRange();
       if (range.invalid) return;
@@ -849,27 +995,26 @@
 
     function applyQuickRange(seconds) {
       const nowSec = Math.floor(Date.now() / 1000);
+      document.getElementById("flt_flight").value = "";
       document.getElementById("flt_start").value = formatEpochToUtc7Input(nowSec - seconds);
       document.getElementById("flt_end").value = formatEpochToUtc7Input(nowSec);
       onDateFilterChange();
     }
 
-    function applyTodayRange() {
-      const tzH = lastStatus && Number.isFinite(Number(lastStatus.tz_offset_hours))
-        ? Number(lastStatus.tz_offset_hours) : 7;
-      const nowSec = Math.floor(Date.now() / 1000);
-      const localDay = new Date((nowSec + tzH * 3600) * 1000);
-      const pad = (n) => String(n).padStart(2, "0");
-      const dayStr = `${localDay.getUTCFullYear()}-${pad(localDay.getUTCMonth() + 1)}-${pad(localDay.getUTCDate())}`;
-      document.getElementById("flt_start").value = `${dayStr}T00:00:00`;
-      document.getElementById("flt_end").value = formatEpochToUtc7Input(nowSec);
-      onDateFilterChange();
-    }
-
-    function clearDateRange() {
+    function applyTodayDate() {
+      document.getElementById("flt_date").value = todayUtc7DateStr();
       document.getElementById("flt_start").value = "";
       document.getElementById("flt_end").value = "";
-      onDateFilterChange();
+      document.getElementById("flt_flight").value = "";
+      onFlightDateChange();
+    }
+
+    function clearAllTimeFilters() {
+      document.getElementById("flt_date").value = "";
+      document.getElementById("flt_flight").value = "";
+      document.getElementById("flt_start").value = "";
+      document.getElementById("flt_end").value = "";
+      onFlightDateChange();
     }
 
     function focusOutageOnChart(rid, lostTs, recTs) {
@@ -877,11 +1022,13 @@
       document.getElementById("chart_rid").value = rid;
       document.getElementById("chart_rid_label").textContent = rid;
       document.getElementById("flt_rid").value = rid;
+      document.getElementById("flt_flight").value = "";
       const fromTs = Math.floor(lostTs - 60);
       const toTs = Math.ceil((recTs || (Date.now() / 1000)) + 60);
       document.getElementById("flt_start").value = formatEpochToUtc7Input(fromTs);
       document.getElementById("flt_end").value = formatEpochToUtc7Input(toTs);
       renderCards(lastStatus ? lastStatus.devices : []);
+      syncFlightBanner();
       onDateFilterChange();
       document.getElementById("sec_chart").scrollIntoView({ behavior: "smooth", block: "start" });
     }
@@ -890,13 +1037,15 @@
       const rid = document.getElementById("flt_rid").value;
       const minMs = document.getElementById("flt_min").value;
       const st = document.getElementById("flt_status").value;
+      const fid = document.getElementById("flt_flight").value;
       const { startTs, endTs } = getActiveTimeRange();
       const qs = new URLSearchParams();
+      if (fid) qs.set("flight_id", fid);
       if (rid) qs.set("remote_id", rid);
       if (Number(minMs) > 0) qs.set("min_duration_ms", minMs);
       if (st) qs.set("status", st);
-      if (startTs !== null) qs.set("start_ts", String(startTs));
-      if (endTs !== null) qs.set("end_ts", String(endTs));
+      if (!fid && startTs !== null) qs.set("start_ts", String(startTs));
+      if (!fid && endTs !== null) qs.set("end_ts", String(endTs));
       document.getElementById("btn_csv").href = "/api/export.csv?" + qs.toString();
     }
 
@@ -908,7 +1057,11 @@
       lastFetchOkAt = Date.now();
 
       document.getElementById("subline").textContent =
-        `Topic: ${data.mqtt_topic} | Ngưỡng mất: ${data.loss_timeout_ms} ms | Khởi chạy: ${data.started_at_local}`;
+        `Topic: ${data.mqtt_topic} | Ngưỡng mất: ${data.loss_timeout_ms} ms | Kết thúc bay: ${data.flight_end_timeout_sec}s | Khởi chạy: ${data.started_at_local}`;
+      if (!flightDateInitialized) {
+        flightDateInitialized = true;
+        document.getElementById("flt_date").value = todayUtc7DateStr();
+      }
       const pillMqtt = document.getElementById("pill_mqtt");
       pillMqtt.className = "pill " + (data.mqtt_connected ? "ok" : "bad");
       pillMqtt.innerHTML = `<span class="dot"></span><span>MQTT: ${data.mqtt_connected ? "Connected" : ("Disconnected" + (data.mqtt_error ? " (" + esc(data.mqtt_error) + ")" : ""))}</span>`;
@@ -935,11 +1088,13 @@
       const rid = document.getElementById("flt_rid").value;
       const minMs = document.getElementById("flt_min").value;
       const st = document.getElementById("flt_status").value;
+      const fid = document.getElementById("flt_flight").value;
       const qs = new URLSearchParams({ limit: "250", min_duration_ms: minMs });
+      if (fid) qs.set("flight_id", fid);
       if (rid) qs.set("remote_id", rid);
       if (st) qs.set("status", st);
-      if (range.startTs !== null) qs.set("start_ts", String(range.startTs));
-      if (range.endTs !== null) qs.set("end_ts", String(range.endTs));
+      if (!fid && range.startTs !== null) qs.set("start_ts", String(range.startTs));
+      if (!fid && range.endTs !== null) qs.set("end_ts", String(range.endTs));
 
       const r = await fetch("/api/events?" + qs.toString(), { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
@@ -984,7 +1139,8 @@
 
     async function loadTimeseries() {
       syncChartRangeBadge();
-      if (!selectedRid) {
+      const fid = document.getElementById("flt_flight").value;
+      if (!selectedRid && !fid) {
         lastSamples = [];
         hoverIdx = -1;
         drawChart([]);
@@ -994,9 +1150,14 @@
       if (range.invalid) return;
 
       const win = document.getElementById("chart_win").value;
-      const qs = new URLSearchParams({ remote_id: selectedRid, window_seconds: win });
-      if (range.startTs !== null) qs.set("start_ts", String(range.startTs));
-      if (range.endTs !== null) qs.set("end_ts", String(range.endTs));
+      const qs = new URLSearchParams({ window_seconds: win });
+      if (fid) {
+        qs.set("flight_id", fid);
+      } else {
+        qs.set("remote_id", selectedRid);
+        if (!range.dayScoped && range.startTs !== null) qs.set("start_ts", String(range.startTs));
+        if (!range.dayScoped && range.endTs !== null) qs.set("end_ts", String(range.endTs));
+      }
 
       const r = await fetch("/api/timeseries?" + qs.toString(), { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
@@ -1219,6 +1380,7 @@
       if (paused || document.hidden) return;
       try {
         await loadStatus();
+        await loadFlights();
         await Promise.all([loadEvents(), loadTimeseries()]);
       } catch (e) {
         if (!paused) {
