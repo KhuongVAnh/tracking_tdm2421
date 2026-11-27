@@ -1,0 +1,55 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: tdm2421-mosquitto
+    restart: unless-stopped
+    ports:
+      - "${MQTT_PUBLIC_PORT:-10002}:1883"
+    environment:
+      - MQTT_USER=${MQTT_USER:-pilot}
+      - MQTT_PASS=${MQTT_PASS:-pilot123}
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/entrypoint.sh:/entrypoint.sh:ro
+      - ./mosquitto_data:/mosquitto/data
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h 127.0.0.1 -p 1883 -u \"$$MQTT_USER\" -P \"$$MQTT_PASS\" -t '$$SYS/broker/uptime' -C 1 -W 3 >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  tracker:
+    build:
+      context: ./tracker
+    container_name: tdm2421-tracker
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    ports:
+      - "${WEB_PUBLIC_PORT:-10003}:8000"
+    environment:
+      - MQTT_HOST=mosquitto
+      - MQTT_PORT=1883
+      - MQTT_USER=${MQTT_USER:-pilot}
+      - MQTT_PASS=${MQTT_PASS:-pilot123}
+      - MQTT_TOPIC=${MQTT_TOPIC:-p3000m/c2/+/tx}
+      - LOSS_TIMEOUT_MS=${LOSS_TIMEOUT_MS:-250}
+      - WATCHER_INTERVAL_MS=${WATCHER_INTERVAL_MS:-20}
+      - TZ_OFFSET_HOURS=${TZ_OFFSET_HOURS:-7}
+      - RETENTION_DAYS=${RETENTION_DAYS:-30}
+      - LOG_MAX_BYTES=${LOG_MAX_BYTES:-10485760}
+      - LOG_BACKUP_COUNT=${LOG_BACKUP_COUNT:-5}
+      - DB_PATH=/app/data/tracker.db
+      - EVENT_LOG_PATH=/app/data/events.log
+      - EVENT_JSONL_PATH=/app/data/events.jsonl
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

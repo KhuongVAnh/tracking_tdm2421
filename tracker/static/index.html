@@ -1,0 +1,1240 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TDM2421 MQTT Signal Tracker</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --topbar: #0b1222;
+      --panel: #152033;
+      --panel-2: #1b2840;
+      --border: #334155;
+      --border-strong: #475569;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.18);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.16);
+      --orange: #fb923c;
+      --orange-bg: rgba(249, 115, 22, 0.18);
+      --blue: #38bdf8;
+      --blue-bg: rgba(56, 189, 248, 0.14);
+      --gray: #94a3b8;
+      --gray-bg: rgba(148, 163, 184, 0.16);
+      --radius: 10px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-padding-top: 16px; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 2px;
+    }
+
+    .num { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    .icon {
+      width: 15px;
+      height: 15px;
+      flex: 0 0 auto;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.85;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .topbar {
+      background: var(--topbar);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--blue-bg);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--blue);
+      display: grid;
+      place-items: center;
+      flex: 0 0 auto;
+    }
+    .brand-icon .icon { width: 18px; height: 18px; }
+    .title-wrap h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.1px;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .meta-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 32px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--gray);
+      flex: 0 0 auto;
+    }
+    .pill.ok { border-color: rgba(34, 197, 94, 0.45); background: var(--green-bg); color: #86efac; }
+    .pill.ok .dot { background: var(--green); }
+    .pill.bad { border-color: rgba(239, 68, 68, 0.5); background: var(--red-bg); color: #fca5a5; }
+    .pill.bad .dot { background: var(--red); }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.45); background: var(--amber-bg); color: #fcd34d; }
+    .pill.warn .dot { background: var(--amber); }
+
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 16px 18px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      gap: 12px;
+    }
+    button.card {
+      width: 100%;
+      text-align: left;
+      font-family: inherit;
+      color: inherit;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      cursor: pointer;
+      display: block;
+      transition: border-color 0.16s ease, background-color 0.16s ease;
+    }
+    button.card:hover { border-color: var(--blue); background: #18253a; }
+    button.card.selected {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 1px var(--blue) inset;
+    }
+    button.card.lost { border-color: rgba(239, 68, 68, 0.65); }
+
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .rid-name {
+      font-size: 16px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      word-break: break-all;
+      color: var(--text);
+    }
+    .topic-text {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      word-break: break-all;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      white-space: nowrap;
+    }
+    .badge-online { background: var(--green-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .badge-lost {
+      background: var(--red-bg);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      animation: pulse 1.3s ease-in-out infinite;
+    }
+    .badge-offline { background: var(--gray-bg); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+    .badge-micro { background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .badge-outage { background: var(--orange-bg); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
+    .badge-reboot { background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.6; }
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .stat-box {
+      background: var(--panel-2);
+      border: 1px solid rgba(255, 255, 255, 0.04);
+      border-radius: 7px;
+      padding: 7px 9px;
+    }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val {
+      font-size: 14px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+    .card-foot {
+      font-size: 11px;
+      color: var(--muted);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .filter-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+      margin-bottom: 10px;
+      align-items: end;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    select, input[type="datetime-local"], button.ctrl, a.btn {
+      min-height: 36px;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    input[type="datetime-local"] {
+      width: 100%;
+      cursor: text;
+      color-scheme: dark;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    select { width: 100%; }
+    .controls select { width: auto; }
+    select:disabled { opacity: 0.5; cursor: not-allowed; }
+    select:hover:not(:disabled), input[type="datetime-local"]:hover, button.ctrl:hover, a.btn:hover {
+      border-color: var(--blue);
+      background: #21304b;
+    }
+    button.ctrl.active {
+      background: #1d4ed8;
+      border-color: var(--blue);
+      color: #ffffff;
+    }
+    button.btn-mini {
+      min-height: 28px;
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+    .err-msg {
+      font-size: 12px;
+      color: #fca5a5;
+      margin-bottom: 8px;
+      display: none;
+    }
+
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 250px;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      border-radius: 6px;
+    }
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(11, 18, 34, 0.96);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      display: none;
+      z-index: 10;
+      white-space: nowrap;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 8px;
+      align-items: center;
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .sw { width: 14px; height: 3px; display: inline-block; }
+    .sw-dash { width: 14px; height: 0; border-top: 2px dashed var(--amber); display: inline-block; }
+    .sw-box { width: 10px; height: 10px; display: inline-block; border-radius: 2px; }
+    .sw-diamond {
+      width: 8px; height: 8px; display: inline-block;
+      background: var(--red); transform: rotate(45deg);
+    }
+
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .summary-item {
+      background: var(--panel-2);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 8px;
+      padding: 8px 11px;
+    }
+    .summary-item .k { font-size: 11px; color: var(--muted); }
+    .summary-item .v {
+      font-size: 15px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      max-height: 460px;
+      overflow-y: auto;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 8px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      padding: 9px 11px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: #172338;
+      color: #cbd5e1;
+      font-weight: 600;
+      z-index: 2;
+      border-bottom: 1px solid var(--border);
+    }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+    .empty {
+      padding: 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    @media (max-width: 640px) {
+      .topbar { padding: 12px 14px; }
+      .container { padding: 12px; }
+      .cards { grid-template-columns: 1fr; }
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+      select, input[type="datetime-local"], button.ctrl, a.btn { min-height: 44px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .badge-lost { animation: none; }
+      button.card, select, button.ctrl, a.btn { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+      </div>
+      <div class="title-wrap">
+        <h1>TDM2421 MQTT C2 Signal Tracker</h1>
+        <div class="subtitle" id="subline">Đang kết nối tới tracker...</div>
+      </div>
+    </div>
+    <div class="meta-pills" aria-live="polite">
+      <div class="pill" id="pill_live"><span class="dot"></span><span>LIVE</span></div>
+      <div class="pill" id="pill_mqtt"><span class="dot"></span><span>MQTT: -</span></div>
+      <div class="pill" id="pill_counts"><span class="num">Online: 0 | Lost: 0</span></div>
+      <div class="pill" id="pill_time">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+        <span class="num" id="pill_time_txt">UTC+7: -</span>
+      </div>
+      <button id="btn_pause" class="ctrl" type="button" aria-pressed="false" onclick="togglePause()">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>
+        <span>Tạm dừng</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section aria-labelledby="sec_devices">
+      <div class="section-head">
+        <h2 id="sec_devices">Trạng thái Remote ID</h2>
+        <span class="hint">Chọn thẻ hoặc dùng Tab/Enter để xem biểu đồ của thiết bị</span>
+      </div>
+      <div class="cards" id="cards">
+        <div class="panel empty">Chưa nhận được gói tin nào trên topic đã subscribe.</div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="sec_chart">
+      <div class="section-head">
+        <h2 id="sec_chart">Biểu đồ tần số MQTT &amp; điểm mất tín hiệu (<span class="mono" id="chart_rid_label">-</span>)</h2>
+        <div class="controls">
+          <span class="badge badge-offline" id="chart_range_badge">5 phút gần nhất</span>
+          <select id="chart_rid" aria-label="Chọn Remote ID trên biểu đồ" onchange="onChartSelect()"></select>
+          <select id="chart_win" aria-label="Khoảng thời gian biểu đồ" onchange="loadTimeseries()">
+            <option value="120">2 phút</option>
+            <option value="300" selected>5 phút</option>
+            <option value="900">15 phút</option>
+            <option value="3600">1 giờ</option>
+            <option value="21600">6 giờ</option>
+            <option value="86400">24 giờ</option>
+          </select>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="hz_canvas" tabindex="0" role="img" aria-label="Biểu đồ tần số MQTT theo thời gian. Dùng phím mũi tên trái và phải để xem từng mốc thời gian."></canvas>
+        <div class="tooltip" id="chart_tip"></div>
+      </div>
+      <div class="legend">
+        <span><i class="sw" style="background:#38bdf8"></i> MQTT Hz (gói/s)</span>
+        <span><i class="sw-dash"></i> Mục tiêu 10 Hz</span>
+        <span><i class="sw-box" style="background:rgba(239,68,68,0.34)"></i> Mất tín hiệu</span>
+        <span><i class="sw-diamond"></i> Điểm bất thường (Gap &ge; ngưỡng)</span>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="sec_events">
+      <div class="section-head">
+        <h2 id="sec_events">Bộ lọc Remote ID &amp; Ngày giờ (UTC+7) — Lịch sử mất tín hiệu</h2>
+        <div class="controls">
+          <button class="ctrl" type="button" onclick="applyQuickRange(900)">15 phút qua</button>
+          <button class="ctrl" type="button" onclick="applyQuickRange(3600)">1 giờ qua</button>
+          <button class="ctrl" type="button" onclick="applyTodayRange()">Hôm nay</button>
+          <button class="ctrl" type="button" onclick="clearDateRange()">Xóa lọc ngày</button>
+          <a class="btn" id="btn_csv" href="/api/export.csv">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Tải CSV</span>
+          </a>
+          <a class="btn" href="/api/export.log" target="_blank" rel="noopener">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>
+            <span>Xem events.log</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label for="flt_rid">Remote ID</label>
+          <select id="flt_rid" onchange="onFilterRidChange()">
+            <option value="">Tất cả Remote ID</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="flt_start">Từ ngày giờ (UTC+7)</label>
+          <input id="flt_start" type="datetime-local" step="1" onchange="onDateFilterChange()" />
+        </div>
+        <div class="field">
+          <label for="flt_end">Đến ngày giờ (UTC+7)</label>
+          <input id="flt_end" type="datetime-local" step="1" onchange="onDateFilterChange()" />
+        </div>
+        <div class="field">
+          <label for="flt_min">Thời lượng mất tối thiểu</label>
+          <select id="flt_min" onchange="loadEvents()">
+            <option value="0">Tất cả (&ge; 250 ms)</option>
+            <option value="500">&ge; 500 ms</option>
+            <option value="1000">&ge; 1 giây</option>
+            <option value="5000">&ge; 5 giây (nghi reboot)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="flt_status">Trạng thái sự cố</label>
+          <select id="flt_status" onchange="loadEvents()">
+            <option value="">Mọi trạng thái</option>
+            <option value="OPEN">Đang mất (OPEN)</option>
+            <option value="CLOSED">Đã khôi phục (CLOSED)</option>
+            <option value="INTERRUPTED">Bị ngắt khi restart tracker</option>
+          </select>
+        </div>
+      </div>
+      <div class="err-msg" id="flt_err" role="alert"></div>
+
+      <div class="summary-strip" aria-live="polite">
+        <div class="summary-item"><div class="k">Tổng số lần mất</div><div class="v" id="sum_total">0</div></div>
+        <div class="summary-item"><div class="k">Đang mất (OPEN)</div><div class="v" id="sum_open">0</div></div>
+        <div class="summary-item"><div class="k">Tổng thời gian mất</div><div class="v" id="sum_downtime">0 ms</div></div>
+        <div class="summary-item"><div class="k">Đoạn mất dài nhất</div><div class="v" id="sum_max">0 ms</div></div>
+        <div class="summary-item"><div class="k">Reboot / Outage / Micro</div><div class="v" id="sum_sev">0 / 0 / 0</div></div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Remote ID</th>
+              <th>Trạng thái</th>
+              <th>Phân loại</th>
+              <th>Bắt đầu mất (UTC+7)</th>
+              <th>Khôi phục (UTC+7)</th>
+              <th>Thời gian mất</th>
+              <th>Ghi chú</th>
+              <th>Xem nhanh</th>
+            </tr>
+          </thead>
+          <tbody id="events_body">
+            <tr><td colspan="9" class="empty">Chưa có sự kiện mất tín hiệu nào.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let paused = false;
+    let selectedRid = "";
+    let lastSamples = [];
+    let lastStatus = null;
+    let hoverIdx = -1;
+    let lastFetchOkAt = 0;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtDur(ms) {
+      if (ms === null || ms === undefined || ms === "") return "-";
+      const v = Number(ms);
+      if (!Number.isFinite(v)) return "-";
+      if (v < 1000) return Math.round(v) + " ms";
+      if (v < 60000) return (v / 1000).toFixed(2) + " s";
+      const m = Math.floor(v / 60000);
+      const s = ((v % 60000) / 1000).toFixed(1);
+      return m + "m " + s + "s";
+    }
+
+    function setLiveIndicator(state, detail) {
+      const pill = document.getElementById("pill_live");
+      if (state === "LIVE") {
+        pill.className = "pill ok";
+        pill.innerHTML = `<span class="dot"></span><span class="num">LIVE${detail ? " · " + esc(detail) : ""}</span>`;
+      } else if (state === "PAUSED") {
+        pill.className = "pill warn";
+        pill.innerHTML = `<span class="dot"></span><span>PAUSED</span>`;
+      } else {
+        pill.className = "pill bad";
+        pill.innerHTML = `<span class="dot"></span><span>STALE${detail ? " · " + esc(detail) : ""}</span>`;
+      }
+    }
+
+    function togglePause() {
+      paused = !paused;
+      const btn = document.getElementById("btn_pause");
+      btn.setAttribute("aria-pressed", paused ? "true" : "false");
+      btn.classList.toggle("active", paused);
+      btn.innerHTML = paused
+        ? `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Tiếp tục</span>`
+        : `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg><span>Tạm dừng</span>`;
+      if (paused) {
+        setLiveIndicator("PAUSED", "");
+      } else {
+        refreshAll();
+      }
+    }
+
+    function syncRidSelectors(devices) {
+      const chartSel = document.getElementById("chart_rid");
+      const fltSel = document.getElementById("flt_rid");
+      const rids = devices.map(d => d.remote_id);
+
+      const curChart = chartSel.value;
+      chartSel.innerHTML = rids.length
+        ? rids.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join("")
+        : `<option value="">(chưa có thiết bị)</option>`;
+      if (selectedRid && rids.includes(selectedRid)) {
+        chartSel.value = selectedRid;
+      } else if (curChart && rids.includes(curChart)) {
+        selectedRid = curChart;
+        chartSel.value = curChart;
+      } else if (rids.length > 0) {
+        selectedRid = rids[0];
+        chartSel.value = selectedRid;
+      } else {
+        selectedRid = "";
+      }
+
+      const curFlt = fltSel.value;
+      fltSel.innerHTML = `<option value="">Tất cả Remote ID</option>` +
+        rids.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+      if (curFlt && rids.includes(curFlt)) fltSel.value = curFlt;
+
+      document.getElementById("chart_rid_label").textContent = selectedRid || "-";
+    }
+
+    function selectDevice(rid) {
+      selectedRid = rid;
+      document.getElementById("chart_rid").value = rid;
+      document.getElementById("chart_rid_label").textContent = rid;
+      renderCards(lastStatus ? lastStatus.devices : []);
+      loadTimeseries();
+    }
+
+    function onChartSelect() {
+      selectedRid = document.getElementById("chart_rid").value;
+      document.getElementById("chart_rid_label").textContent = selectedRid || "-";
+      renderCards(lastStatus ? lastStatus.devices : []);
+      loadTimeseries();
+    }
+
+    function renderCards(devices) {
+      const box = document.getElementById("cards");
+      const activeEl = document.activeElement;
+      const focusedRid = activeEl && activeEl.dataset ? activeEl.dataset.rid : null;
+
+      if (!devices || devices.length === 0) {
+        box.innerHTML = `<div class="panel empty">Chưa nhận được gói tin nào trên topic <code class="mono">${esc(lastStatus?.mqtt_topic || "p3000m/c2/+/tx")}</code>.</div>`;
+        return;
+      }
+      box.innerHTML = devices.map(d => {
+        const isLost = d.status === "LOST";
+        const isOnline = d.status === "ONLINE";
+        const isSelected = d.remote_id === selectedRid;
+        const badgeCls = isOnline ? "badge-online" : (isLost ? "badge-lost" : "badge-offline");
+        const cardCls = `card${isSelected ? " selected" : ""}${isLost ? " lost" : ""}`;
+        const outageText = isLost
+          ? `<span style="color:#fca5a5;font-weight:700">Đang mất: ${fmtDur(d.current_outage_ms)}</span>`
+          : (d.status === "OFFLINE"
+              ? `<span>Chờ gói mới sau restart</span>`
+              : `<span>Im lặng: ${fmtDur(d.silence_ms)}</span>`);
+        return `
+          <button type="button" class="${cardCls}" data-rid="${esc(d.remote_id)}" aria-pressed="${isSelected ? "true" : "false"}" onclick="selectDevice('${esc(d.remote_id)}')">
+            <div class="card-top">
+              <div>
+                <div class="rid-name">${esc(d.remote_id)}</div>
+                <div class="topic-text">${esc(d.topic)}</div>
+              </div>
+              <span class="badge ${badgeCls}">${esc(d.status)}</span>
+            </div>
+            <div class="stats-grid">
+              <div class="stat-box"><div class="stat-label">MQTT Hz</div><div class="stat-val">${Number(d.mqtt_hz).toFixed(1)} Hz</div></div>
+              <div class="stat-box"><div class="stat-label">MAVLink</div><div class="stat-val">${Number(d.mav_fps).toFixed(1)} f/s</div></div>
+              <div class="stat-box"><div class="stat-label">Lưu lượng</div><div class="stat-val">${Math.round(d.bytes_per_sec)} B/s</div></div>
+              <div class="stat-box"><div class="stat-label">Max Gap (1s)</div><div class="stat-val">${fmtDur(d.cur_max_gap_ms)}</div></div>
+              <div class="stat-box"><div class="stat-label">Số lần mất</div><div class="stat-val">${d.total_outages}</div></div>
+              <div class="stat-box"><div class="stat-label">Tổng mất</div><div class="stat-val">${fmtDur(d.total_downtime_ms)}</div></div>
+            </div>
+            <div class="card-foot">
+              <div>${outageText} &middot; Tổng gói: <span class="num">${d.total_packets}</span></div>
+              <div class="mono">Gói cuối: ${esc(d.last_packet_local || "-")}</div>
+              <div class="mono">Mất gần nhất: ${esc(d.last_lost_local || "-")} &rarr; ${esc(d.last_recovered_local || "-")}</div>
+            </div>
+          </button>
+        `;
+      }).join("");
+
+      if (focusedRid) {
+        const btn = box.querySelector(`button.card[data-rid="${CSS.escape(focusedRid)}"]`);
+        if (btn) btn.focus({ preventScroll: true });
+      }
+    }
+
+    function sevBadge(sev) {
+      if (sev === "REBOOT_SUSPECT") return `<span class="badge badge-reboot">REBOOT (&ge;5s)</span>`;
+      if (sev === "OUTAGE") return `<span class="badge badge-outage">OUTAGE (1-5s)</span>`;
+      if (sev === "MICRO_GAP") return `<span class="badge badge-micro">MICRO_GAP (&lt;1s)</span>`;
+      if (sev === "OPEN") return `<span class="badge badge-lost">ĐANG MẤT</span>`;
+      return `<span class="badge badge-offline">${esc(sev)}</span>`;
+    }
+
+    function parseUtc7InputToEpoch(val) {
+      if (!val) return null;
+      const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(val.trim());
+      if (!m) return null;
+      const tzH = lastStatus && Number.isFinite(Number(lastStatus.tz_offset_hours))
+        ? Number(lastStatus.tz_offset_hours) : 7;
+      const utcMs = Date.UTC(
+        Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+        Number(m[4]), Number(m[5]), Number(m[6] || "0")
+      );
+      return (utcMs / 1000) - tzH * 3600;
+    }
+
+    function formatEpochToUtc7Input(epochSec) {
+      const tzH = lastStatus && Number.isFinite(Number(lastStatus.tz_offset_hours))
+        ? Number(lastStatus.tz_offset_hours) : 7;
+      const d = new Date((epochSec + tzH * 3600) * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}` +
+             `T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+    }
+
+    function getActiveTimeRange() {
+      const startVal = document.getElementById("flt_start").value;
+      const endVal = document.getElementById("flt_end").value;
+      const startTs = parseUtc7InputToEpoch(startVal);
+      const endTs = parseUtc7InputToEpoch(endVal);
+      const errBox = document.getElementById("flt_err");
+      if (startTs !== null && endTs !== null && startTs > endTs) {
+        errBox.textContent = "Thời gian bắt đầu không được lớn hơn thời gian kết thúc.";
+        errBox.style.display = "block";
+        return { startTs: null, endTs: null, invalid: true };
+      }
+      errBox.style.display = "none";
+      return { startTs, endTs, invalid: false, startVal, endVal };
+    }
+
+    function syncChartRangeBadge() {
+      const { startTs, endTs, startVal, endVal } = getActiveTimeRange();
+      const winSel = document.getElementById("chart_win");
+      const badge = document.getElementById("chart_range_badge");
+      if (startTs !== null || endTs !== null) {
+        winSel.disabled = true;
+        const left = startVal ? startVal.replace("T", " ") : "...";
+        const right = endVal ? endVal.replace("T", " ") : "Hiện tại";
+        badge.textContent = `${left} → ${right}`;
+        badge.className = "badge badge-micro";
+      } else {
+        winSel.disabled = false;
+        const opt = winSel.options[winSel.selectedIndex];
+        badge.textContent = (opt ? opt.text : "5 phút") + " gần nhất";
+        badge.className = "badge badge-offline";
+      }
+    }
+
+    function onFilterRidChange() {
+      const rid = document.getElementById("flt_rid").value;
+      if (rid) {
+        selectedRid = rid;
+        document.getElementById("chart_rid").value = rid;
+        document.getElementById("chart_rid_label").textContent = rid;
+        renderCards(lastStatus ? lastStatus.devices : []);
+      }
+      loadEvents();
+      loadTimeseries();
+    }
+
+    function onDateFilterChange() {
+      syncChartRangeBadge();
+      const range = getActiveTimeRange();
+      if (range.invalid) return;
+      loadEvents();
+      loadTimeseries();
+    }
+
+    function applyQuickRange(seconds) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      document.getElementById("flt_start").value = formatEpochToUtc7Input(nowSec - seconds);
+      document.getElementById("flt_end").value = formatEpochToUtc7Input(nowSec);
+      onDateFilterChange();
+    }
+
+    function applyTodayRange() {
+      const tzH = lastStatus && Number.isFinite(Number(lastStatus.tz_offset_hours))
+        ? Number(lastStatus.tz_offset_hours) : 7;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const localDay = new Date((nowSec + tzH * 3600) * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      const dayStr = `${localDay.getUTCFullYear()}-${pad(localDay.getUTCMonth() + 1)}-${pad(localDay.getUTCDate())}`;
+      document.getElementById("flt_start").value = `${dayStr}T00:00:00`;
+      document.getElementById("flt_end").value = formatEpochToUtc7Input(nowSec);
+      onDateFilterChange();
+    }
+
+    function clearDateRange() {
+      document.getElementById("flt_start").value = "";
+      document.getElementById("flt_end").value = "";
+      onDateFilterChange();
+    }
+
+    function focusOutageOnChart(rid, lostTs, recTs) {
+      selectedRid = rid;
+      document.getElementById("chart_rid").value = rid;
+      document.getElementById("chart_rid_label").textContent = rid;
+      document.getElementById("flt_rid").value = rid;
+      const fromTs = Math.floor(lostTs - 60);
+      const toTs = Math.ceil((recTs || (Date.now() / 1000)) + 60);
+      document.getElementById("flt_start").value = formatEpochToUtc7Input(fromTs);
+      document.getElementById("flt_end").value = formatEpochToUtc7Input(toTs);
+      renderCards(lastStatus ? lastStatus.devices : []);
+      onDateFilterChange();
+      document.getElementById("sec_chart").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function updateCsvHref() {
+      const rid = document.getElementById("flt_rid").value;
+      const minMs = document.getElementById("flt_min").value;
+      const st = document.getElementById("flt_status").value;
+      const { startTs, endTs } = getActiveTimeRange();
+      const qs = new URLSearchParams();
+      if (rid) qs.set("remote_id", rid);
+      if (Number(minMs) > 0) qs.set("min_duration_ms", minMs);
+      if (st) qs.set("status", st);
+      if (startTs !== null) qs.set("start_ts", String(startTs));
+      if (endTs !== null) qs.set("end_ts", String(endTs));
+      document.getElementById("btn_csv").href = "/api/export.csv?" + qs.toString();
+    }
+
+    async function loadStatus() {
+      const r = await fetch("/api/status", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json();
+      lastStatus = data;
+      lastFetchOkAt = Date.now();
+
+      document.getElementById("subline").textContent =
+        `Topic: ${data.mqtt_topic} | Ngưỡng mất: ${data.loss_timeout_ms} ms | Khởi chạy: ${data.started_at_local}`;
+      const pillMqtt = document.getElementById("pill_mqtt");
+      pillMqtt.className = "pill " + (data.mqtt_connected ? "ok" : "bad");
+      pillMqtt.innerHTML = `<span class="dot"></span><span>MQTT: ${data.mqtt_connected ? "Connected" : ("Disconnected" + (data.mqtt_error ? " (" + esc(data.mqtt_error) + ")" : ""))}</span>`;
+
+      document.getElementById("pill_counts").innerHTML =
+        `<span class="num">Thiết bị: ${data.device_count} | Online: ${data.online_count} | Lost: ${data.lost_count}</span>`;
+      document.getElementById("pill_time_txt").textContent = `UTC+7: ${data.server_time_local}`;
+
+      if (!paused) {
+        const hhmmss = (data.server_time_local || "").slice(11, 19);
+        setLiveIndicator("LIVE", hhmmss);
+      }
+
+      syncRidSelectors(data.devices || []);
+      renderCards(data.devices || []);
+      updateCsvHref();
+    }
+
+    async function loadEvents() {
+      updateCsvHref();
+      const range = getActiveTimeRange();
+      if (range.invalid) return;
+
+      const rid = document.getElementById("flt_rid").value;
+      const minMs = document.getElementById("flt_min").value;
+      const st = document.getElementById("flt_status").value;
+      const qs = new URLSearchParams({ limit: "250", min_duration_ms: minMs });
+      if (rid) qs.set("remote_id", rid);
+      if (st) qs.set("status", st);
+      if (range.startTs !== null) qs.set("start_ts", String(range.startTs));
+      if (range.endTs !== null) qs.set("end_ts", String(range.endTs));
+
+      const r = await fetch("/api/events?" + qs.toString(), { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json();
+
+      const sum = data.summary || {};
+      document.getElementById("sum_total").textContent = sum.total_count ?? 0;
+      document.getElementById("sum_open").textContent = sum.open_count ?? 0;
+      document.getElementById("sum_downtime").textContent = fmtDur(sum.total_downtime_ms ?? 0);
+      document.getElementById("sum_max").textContent = fmtDur(sum.max_duration_ms ?? 0);
+      document.getElementById("sum_sev").textContent =
+        `${sum.reboot_count ?? 0} / ${sum.outage_count ?? 0} / ${sum.micro_gap_count ?? 0}`;
+
+      const rows = data.events || [];
+      const tbody = document.getElementById("events_body");
+      if (rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="empty">Không có sự kiện mất tín hiệu nào khớp bộ lọc.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(ev => {
+        const stBadge = ev.status === "OPEN"
+          ? `<span class="badge badge-lost">OPEN</span>`
+          : (ev.status === "CLOSED"
+              ? `<span class="badge badge-online">CLOSED</span>`
+              : `<span class="badge badge-offline">${esc(ev.status)}</span>`);
+        const recArg = ev.recovered_at_ts !== null && ev.recovered_at_ts !== undefined ? Number(ev.recovered_at_ts) : "null";
+        return `
+          <tr>
+            <td class="mono">${ev.id}</td>
+            <td class="mono">${esc(ev.remote_id)}</td>
+            <td>${stBadge}</td>
+            <td>${sevBadge(ev.severity)}</td>
+            <td class="mono">${esc(ev.lost_at_local || "-")}</td>
+            <td class="mono">${esc(ev.recovered_at_local || "Chưa khôi phục")}</td>
+            <td class="mono"><b>${fmtDur(ev.duration_ms)}</b></td>
+            <td>${esc(ev.note || "")}</td>
+            <td><button type="button" class="ctrl btn-mini" onclick="focusOutageOnChart('${esc(ev.remote_id)}', ${Number(ev.lost_at_ts)}, ${recArg})">Biểu đồ</button></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function loadTimeseries() {
+      syncChartRangeBadge();
+      if (!selectedRid) {
+        lastSamples = [];
+        hoverIdx = -1;
+        drawChart([]);
+        return;
+      }
+      const range = getActiveTimeRange();
+      if (range.invalid) return;
+
+      const win = document.getElementById("chart_win").value;
+      const qs = new URLSearchParams({ remote_id: selectedRid, window_seconds: win });
+      if (range.startTs !== null) qs.set("start_ts", String(range.startTs));
+      if (range.endTs !== null) qs.set("end_ts", String(range.endTs));
+
+      const r = await fetch("/api/timeseries?" + qs.toString(), { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json();
+      lastSamples = data.samples || [];
+      if (hoverIdx >= lastSamples.length) hoverIdx = -1;
+      drawChart(lastSamples);
+    }
+
+    function drawChart(samples) {
+      const canvas = document.getElementById("hz_canvas");
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(300, Math.floor(rect.width));
+      const h = Math.max(180, Math.floor(rect.height));
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 46, padR = 16, padT = 16, padB = 26;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      let maxHz = 15;
+      for (const s of samples) {
+        if (s.mqtt_hz > maxHz) maxHz = s.mqtt_hz;
+      }
+      maxHz = Math.ceil(maxHz / 5) * 5 + 5;
+
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px ui-monospace, monospace";
+      for (let i = 0; i <= 4; i++) {
+        const val = (maxHz * i) / 4;
+        const y = padT + plotH - (plotH * i) / 4;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+        ctx.fillText(val.toFixed(0), 6, y + 4);
+      }
+
+      if (samples.length === 0) {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "13px sans-serif";
+        ctx.fillText("Chưa có dữ liệu chuỗi thời gian cho thiết bị này.", padL + 14, padT + plotH / 2);
+        return;
+      }
+
+      const thresholdMs = lastStatus ? lastStatus.loss_timeout_ms : 250;
+      const minTs = samples[0].ts;
+      const maxTs = Math.max(minTs + 1, samples[samples.length - 1].ts);
+      const xOf = (ts) => padL + ((ts - minTs) / (maxTs - minTs)) * plotW;
+      const yOf = (hz) => padT + plotH - Math.min(1, Math.max(0, hz / maxHz)) * plotH;
+
+      // Loss bands (background layer)
+      const barW = Math.max(3, plotW / Math.max(samples.length, 30));
+      for (const s of samples) {
+        if (s.lost_flag || s.max_gap_ms >= thresholdMs) {
+          const x = xOf(s.ts) - barW / 2;
+          ctx.fillStyle = s.lost_flag ? "rgba(239, 68, 68, 0.34)" : "rgba(245, 158, 11, 0.22)";
+          ctx.fillRect(Math.max(padL, x), padT, barW, plotH);
+        }
+      }
+
+      // 10 Hz target line + direct text label
+      if (10 <= maxHz) {
+        const y10 = yOf(10);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.78)";
+        ctx.beginPath();
+        ctx.moveTo(padL, y10);
+        ctx.lineTo(w - padR, y10);
+        ctx.stroke();
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.fillText("10 Hz", w - padR - 34, y10 - 4);
+        ctx.restore();
+      }
+
+      // Line + area fill
+      ctx.beginPath();
+      samples.forEach((s, idx) => {
+        const x = xOf(s.ts);
+        const y = yOf(s.mqtt_hz);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.lineTo(xOf(samples[samples.length - 1].ts), padT + plotH);
+      ctx.lineTo(xOf(samples[0].ts), padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+      ctx.fill();
+
+      // Distinct diamond markers on anomaly points (shape + color, not hue alone)
+      for (const s of samples) {
+        if (s.lost_flag || s.max_gap_ms >= thresholdMs) {
+          const cx = xOf(s.ts);
+          const cy = yOf(s.mqtt_hz);
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = s.lost_flag ? "#ef4444" : "#f59e0b";
+          ctx.strokeStyle = "#0f172a";
+          ctx.lineWidth = 1.2;
+          ctx.fillRect(-3.5, -3.5, 7, 7);
+          ctx.strokeRect(-3.5, -3.5, 7, 7);
+          ctx.restore();
+        }
+      }
+
+      // Hover/keyboard cursor crosshair
+      if (hoverIdx >= 0 && hoverIdx < samples.length) {
+        const hs = samples[hoverIdx];
+        const hx = xOf(hs.ts);
+        const hy = yOf(hs.mqtt_hz);
+        ctx.save();
+        ctx.strokeStyle = "rgba(248, 250, 252, 0.45)";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(hx, padT);
+        ctx.lineTo(hx, padT + plotH);
+        ctx.stroke();
+        ctx.fillStyle = "#f8fafc";
+        ctx.beginPath();
+        ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // X axis labels
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px ui-monospace, monospace";
+      const midIdx = Math.floor(samples.length / 2);
+      const tStart = (samples[0].ts_local || "").slice(11, 19);
+      const tMid = (samples[midIdx].ts_local || "").slice(11, 19);
+      const tEnd = (samples[samples.length - 1].ts_local || "").slice(11, 19);
+      ctx.fillText(tStart, padL, h - 6);
+      ctx.fillText(tMid, padL + plotW / 2 - 26, h - 6);
+      ctx.fillText(tEnd, w - padR - 58, h - 6);
+    }
+
+    function showTooltipForIndex(idx) {
+      const canvas = document.getElementById("hz_canvas");
+      const tip = document.getElementById("chart_tip");
+      if (idx < 0 || idx >= lastSamples.length) {
+        hoverIdx = -1;
+        tip.style.display = "none";
+        drawChart(lastSamples);
+        return;
+      }
+      hoverIdx = idx;
+      const best = lastSamples[idx];
+      const rect = canvas.getBoundingClientRect();
+      const padL = 46, padR = 16;
+      const plotW = rect.width - padL - padR;
+      const minTs = lastSamples[0].ts;
+      const maxTs = Math.max(minTs + 1, lastSamples[lastSamples.length - 1].ts);
+      const x = padL + ((best.ts - minTs) / (maxTs - minTs)) * plotW;
+
+      tip.innerHTML =
+        `${esc(best.ts_local)}<br>` +
+        `MQTT: ${best.mqtt_hz} Hz | MAV: ${best.mav_fps} f/s<br>` +
+        `Bytes: ${Math.round(best.bytes_per_sec)} B/s | maxGap: ${fmtDur(best.max_gap_ms)}`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(Math.max(8, rect.width - 230), Math.max(8, x + 12)) + "px";
+      tip.style.top = "14px";
+      drawChart(lastSamples);
+    }
+
+    (function bindChartInteractions() {
+      const canvas = document.getElementById("hz_canvas");
+      canvas.addEventListener("mousemove", (ev) => {
+        if (!lastSamples.length) { showTooltipForIndex(-1); return; }
+        const rect = canvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        const padL = 46, padR = 16;
+        const plotW = rect.width - padL - padR;
+        if (x < padL || x > rect.width - padR) { showTooltipForIndex(-1); return; }
+        const ratio = (x - padL) / Math.max(1, plotW);
+        const minTs = lastSamples[0].ts;
+        const maxTs = Math.max(minTs + 1, lastSamples[lastSamples.length - 1].ts);
+        const targetTs = minTs + ratio * (maxTs - minTs);
+        let bestIdx = 0;
+        let bestDiff = Math.abs(lastSamples[0].ts - targetTs);
+        for (let i = 1; i < lastSamples.length; i++) {
+          const d = Math.abs(lastSamples[i].ts - targetTs);
+          if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+        }
+        showTooltipForIndex(bestIdx);
+      });
+      canvas.addEventListener("mouseleave", () => showTooltipForIndex(-1));
+      canvas.addEventListener("keydown", (ev) => {
+        if (!lastSamples.length) return;
+        if (ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          const next = hoverIdx < 0 ? lastSamples.length - 1 : Math.max(0, hoverIdx - 1);
+          showTooltipForIndex(next);
+        } else if (ev.key === "ArrowRight") {
+          ev.preventDefault();
+          const next = hoverIdx < 0 ? 0 : Math.min(lastSamples.length - 1, hoverIdx + 1);
+          showTooltipForIndex(next);
+        } else if (ev.key === "Escape") {
+          showTooltipForIndex(-1);
+        }
+      });
+    })();
+
+    async function refreshAll() {
+      if (paused || document.hidden) return;
+      try {
+        await loadStatus();
+        await Promise.all([loadEvents(), loadTimeseries()]);
+      } catch (e) {
+        if (!paused) {
+          setLiveIndicator("STALE", "mất kết nối API");
+        }
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !paused) {
+        refreshAll();
+      }
+    });
+    window.addEventListener("resize", () => drawChart(lastSamples));
+    refreshAll();
+    setInterval(refreshAll, 1000);
+  </script>
+</body>
+</html>

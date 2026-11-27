@@ -1,0 +1,6 @@
+.env
+data/
+mosquitto_data/
+__pycache__/
+*.pyc
+.pytest_cache/
