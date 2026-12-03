@@ -2,13 +2,24 @@ from typing import Optional, Tuple
 
 
 def extract_remote_id(topic: str) -> str:
-    """Extract the Remote ID from topics like `p3000m/c2/<RID>/tx`."""
+    """Extract the Remote ID from topics like `p3000m/c2/<RID>/tx` or `p3000m/c2/<RID>/event/<kind>`."""
     parts = [p for p in topic.strip("/").split("/") if p]
-    if len(parts) >= 4 and parts[-1] == "tx" and parts[-3] == "c2":
-        return parts[-2]
+    for idx, part in enumerate(parts):
+        if part == "c2" and idx + 1 < len(parts):
+            return parts[idx + 1]
+    if len(parts) >= 3 and parts[-2] == "event":
+        return parts[-3]
     if len(parts) >= 2 and parts[-1] in ("tx", "rx", "data"):
         return parts[-2]
     return parts[-1] if parts else "unknown"
+
+
+def extract_event_subtopic(topic: str) -> Optional[str]:
+    """Return event subtopic (`boot`, `outage`, `ip`, `hb`) if `topic` ends with `/event/<kind>`, else None."""
+    parts = [p for p in topic.strip("/").split("/") if p]
+    if len(parts) >= 2 and parts[-2] == "event":
+        return parts[-1].lower()
+    return None
 
 
 def inspect_mavlink_payload(payload: bytes) -> Tuple[int, int, int, Optional[int]]:

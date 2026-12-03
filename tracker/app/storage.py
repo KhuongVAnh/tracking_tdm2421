@@ -8,14 +8,13 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 def classify_severity(duration_ms: Optional[float]) -> str:
+    """Classify unconfirmed server-side C2 stream silence (never guesses REBOOT blindly)."""
     if duration_ms is None:
         return "OPEN"
-    if duration_ms >= 5000.0:
-        return "REBOOT_SUSPECT"
     if duration_ms >= 1000.0:
         return "OUTAGE"
     return "MICRO_GAP"
@@ -74,6 +73,13 @@ class TrackerStorage:
         logger.addHandler(handler)
         return logger
 
+    @staticmethod
+    def _ensure_columns(cur: sqlite3.Cursor, table: str, additions: List[Tuple[str, str]]) -> None:
+        existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col_name, col_ddl in additions:
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl};")
+
     def _init_schema(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
@@ -93,7 +99,13 @@ class TrackerStorage:
                     total_outages INTEGER NOT NULL DEFAULT 0,
                     total_downtime_ms REAL NOT NULL DEFAULT 0,
                     max_gap_ms REAL NOT NULL DEFAULT 0,
-                    last_sysid INTEGER
+                    last_sysid INTEGER,
+                    last_boot_id INTEGER,
+                    last_reset_reason TEXT DEFAULT '',
+                    current_ip TEXT DEFAULT '',
+                    last_rssi_dbm INTEGER,
+                    total_reboots INTEGER NOT NULL DEFAULT 0,
+                    total_ip_changes INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS flights (
@@ -121,7 +133,20 @@ class TrackerStorage:
                     duration_ms REAL,
                     status TEXT NOT NULL,
                     severity TEXT NOT NULL,
-                    note TEXT DEFAULT ''
+                    note TEXT DEFAULT '',
+                    event_type TEXT NOT NULL DEFAULT 'C2_GAP',
+                    confirmed_by_device INTEGER NOT NULL DEFAULT 0,
+                    boot_id INTEGER,
+                    reset_reason TEXT DEFAULT '',
+                    drop_reason TEXT DEFAULT '',
+                    old_ip TEXT DEFAULT '',
+                    new_ip TEXT DEFAULT '',
+                    ip_cause TEXT DEFAULT '',
+                    rssi_lost_dbm INTEGER,
+                    rssi_rec_dbm INTEGER,
+                    lat REAL,
+                    lon REAL,
+                    alt REAL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_outages_rid_lost
@@ -130,6 +155,20 @@ class TrackerStorage:
                     ON outages(lost_at_ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_outages_status
                     ON outages(status);
+
+                CREATE TABLE IF NOT EXISTS device_event_receipts (
+                    remote_id TEXT NOT NULL,
+                    boot_id INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    received_at_ts REAL NOT NULL,
+                    outage_id INTEGER,
+                    raw_json TEXT NOT NULL,
+                    PRIMARY KEY (remote_id, boot_id, seq)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_receipts_ts
+                    ON device_event_receipts(received_at_ts DESC);
 
                 CREATE TABLE IF NOT EXISTS rate_samples (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,11 +186,40 @@ class TrackerStorage:
                     ON rate_samples(remote_id, ts DESC);
                 """
             )
-            # Safe migration for pre-existing databases lacking outages.flight_id
-            cols = {row[1] for row in cur.execute("PRAGMA table_info(outages)").fetchall()}
-            if "flight_id" not in cols:
-                cur.execute("ALTER TABLE outages ADD COLUMN flight_id INTEGER;")
+            self._ensure_columns(
+                cur,
+                "devices",
+                [
+                    ("last_boot_id", "INTEGER"),
+                    ("last_reset_reason", "TEXT DEFAULT ''"),
+                    ("current_ip", "TEXT DEFAULT ''"),
+                    ("last_rssi_dbm", "INTEGER"),
+                    ("total_reboots", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_ip_changes", "INTEGER NOT NULL DEFAULT 0"),
+                ],
+            )
+            self._ensure_columns(
+                cur,
+                "outages",
+                [
+                    ("flight_id", "INTEGER"),
+                    ("event_type", "TEXT NOT NULL DEFAULT 'C2_GAP'"),
+                    ("confirmed_by_device", "INTEGER NOT NULL DEFAULT 0"),
+                    ("boot_id", "INTEGER"),
+                    ("reset_reason", "TEXT DEFAULT ''"),
+                    ("drop_reason", "TEXT DEFAULT ''"),
+                    ("old_ip", "TEXT DEFAULT ''"),
+                    ("new_ip", "TEXT DEFAULT ''"),
+                    ("ip_cause", "TEXT DEFAULT ''"),
+                    ("rssi_lost_dbm", "INTEGER"),
+                    ("rssi_rec_dbm", "INTEGER"),
+                    ("lat", "REAL"),
+                    ("lon", "REAL"),
+                    ("alt", "REAL"),
+                ],
+            )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_outages_flight ON outages(flight_id);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_outages_sev ON outages(severity);")
             self._conn.commit()
 
     def close_stale_open_outages_on_boot(self, boot_ts: float) -> int:
@@ -192,6 +260,35 @@ class TrackerStorage:
             rows = self._conn.execute("SELECT * FROM devices ORDER BY remote_id ASC").fetchall()
             return [dict(r) for r in rows]
 
+    def load_seen_event_keys(self) -> Set[Tuple[str, int, int]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT remote_id, boot_id, seq FROM device_event_receipts"
+            ).fetchall()
+            return {(str(r["remote_id"]), int(r["boot_id"]), int(r["seq"])) for r in rows}
+
+    def record_device_event_receipt(
+        self,
+        remote_id: str,
+        boot_id: int,
+        seq: int,
+        event_type: str,
+        received_at_ts: float,
+        outage_id: Optional[int],
+        raw_json: str,
+    ) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO device_event_receipts (
+                    remote_id, boot_id, seq, event_type, received_at_ts, outage_id, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (remote_id, boot_id, seq, event_type, received_at_ts, outage_id, raw_json),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def upsert_device(self, dev: Dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
@@ -199,8 +296,10 @@ class TrackerStorage:
                 INSERT INTO devices (
                     remote_id, topic, status, first_seen_ts, last_packet_ts,
                     last_lost_ts, last_recovered_ts, total_packets, total_bytes,
-                    total_mav_frames, total_outages, total_downtime_ms, max_gap_ms, last_sysid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_mav_frames, total_outages, total_downtime_ms, max_gap_ms, last_sysid,
+                    last_boot_id, last_reset_reason, current_ip, last_rssi_dbm,
+                    total_reboots, total_ip_changes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(remote_id) DO UPDATE SET
                     topic = excluded.topic,
                     status = excluded.status,
@@ -213,7 +312,13 @@ class TrackerStorage:
                     total_outages = excluded.total_outages,
                     total_downtime_ms = excluded.total_downtime_ms,
                     max_gap_ms = excluded.max_gap_ms,
-                    last_sysid = excluded.last_sysid
+                    last_sysid = excluded.last_sysid,
+                    last_boot_id = excluded.last_boot_id,
+                    last_reset_reason = excluded.last_reset_reason,
+                    current_ip = excluded.current_ip,
+                    last_rssi_dbm = excluded.last_rssi_dbm,
+                    total_reboots = excluded.total_reboots,
+                    total_ip_changes = excluded.total_ip_changes
                 """,
                 (
                     dev["remote_id"],
@@ -230,6 +335,12 @@ class TrackerStorage:
                     dev["total_downtime_ms"],
                     dev["max_gap_ms"],
                     dev.get("last_sysid"),
+                    dev.get("last_boot_id"),
+                    dev.get("last_reset_reason", ""),
+                    dev.get("current_ip", ""),
+                    dev.get("last_rssi_dbm"),
+                    int(dev.get("total_reboots", 0)),
+                    int(dev.get("total_ip_changes", 0)),
                 ),
             )
             self._conn.commit()
@@ -251,6 +362,27 @@ class TrackerStorage:
                 f"lost_at={format_ts(payload.get('lost_at_ts'), self.tz)} "
                 f"duration_ms={payload.get('duration_ms', 0):.1f} "
                 f"severity={payload.get('severity')}"
+            )
+        elif event_type in ("REBOOT", "FLIGHT_BOOT"):
+            text_line = (
+                f"[{ts_str}] [{event_type}] remote_id={remote_id} "
+                f"boot_id={payload.get('boot_id')} reason={payload.get('reset_reason')} "
+                f"ip={payload.get('new_ip')} boot_to_net_ms={payload.get('duration_ms', 0):.0f}"
+            )
+        elif event_type == "SIGNAL_LOSS":
+            text_line = (
+                f"[{ts_str}] [SIGNAL_LOSS] remote_id={remote_id} "
+                f"lost_at={format_ts(payload.get('lost_at_ts'), self.tz)} "
+                f"recovered_at={format_ts(payload.get('recovered_at_ts'), self.tz)} "
+                f"duration_ms={payload.get('duration_ms', 0):.1f} "
+                f"drop_reason={payload.get('drop_reason')} "
+                f"rssi={payload.get('rssi_lost_dbm')}->{payload.get('rssi_rec_dbm')}dBm"
+            )
+        elif event_type == "IP_CHANGE":
+            text_line = (
+                f"[{ts_str}] [IP_CHANGE] remote_id={remote_id} "
+                f"old_ip={payload.get('old_ip')} new_ip={payload.get('new_ip')} "
+                f"cause={payload.get('ip_cause')} rssi={payload.get('rssi_rec_dbm')}dBm"
             )
         elif event_type == "FLIGHT_START":
             text_line = (
@@ -389,8 +521,10 @@ class TrackerStorage:
         sql = f"""
             SELECT
                 f.*,
-                COUNT(o.id) AS outage_count,
-                COALESCE(SUM(o.duration_ms), 0.0) AS downtime_ms
+                COALESCE(SUM(CASE WHEN o.id IS NOT NULL AND o.status != 'INFO' THEN 1 ELSE 0 END), 0) AS outage_count,
+                COALESCE(SUM(CASE WHEN o.id IS NOT NULL AND o.status != 'INFO' THEN o.duration_ms ELSE 0.0 END), 0.0) AS downtime_ms,
+                COALESCE(SUM(CASE WHEN o.severity IN ('REBOOT', 'REBOOT_SUSPECT') THEN 1 ELSE 0 END), 0) AS reboot_count,
+                COALESCE(SUM(CASE WHEN o.severity = 'IP_CHANGE' THEN 1 ELSE 0 END), 0) AS ip_change_count
             FROM flights f
             LEFT JOIN outages o ON o.flight_id = f.id
             {where}
@@ -434,8 +568,10 @@ class TrackerStorage:
         with self._lock:
             cur = self._conn.execute(
                 """
-                INSERT INTO outages (remote_id, topic, flight_id, lost_at_ts, detected_at_ts, status, severity)
-                VALUES (?, ?, ?, ?, ?, 'OPEN', 'OPEN')
+                INSERT INTO outages (
+                    remote_id, topic, flight_id, lost_at_ts, detected_at_ts,
+                    status, severity, event_type, confirmed_by_device
+                ) VALUES (?, ?, ?, ?, ?, 'OPEN', 'OPEN', 'C2_GAP', 0)
                 """,
                 (remote_id, topic, flight_id, lost_at_ts, detected_at_ts),
             )
@@ -475,19 +611,24 @@ class TrackerStorage:
                     """
                     UPDATE outages
                     SET recovered_at_ts = ?, duration_ms = ?, status = 'CLOSED', severity = ?
-                    WHERE id = ?
+                    WHERE id = ? AND confirmed_by_device = 0
                     """,
                     (recovered_at_ts, duration_ms, severity, outage_id),
                 )
                 if cur.rowcount == 0:
+                    existing = self._conn.execute(
+                        "SELECT id FROM outages WHERE id = ?", (outage_id,)
+                    ).fetchone()
+                    if existing is not None:
+                        return int(existing["id"])
                     outage_id = None
             if outage_id is None:
                 cur = self._conn.execute(
                     """
                     INSERT INTO outages (
                         remote_id, topic, flight_id, lost_at_ts, detected_at_ts,
-                        recovered_at_ts, duration_ms, status, severity
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?)
+                        recovered_at_ts, duration_ms, status, severity, event_type, confirmed_by_device
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, 'C2_GAP', 0)
                     """,
                     (remote_id, topic, flight_id, lost_at_ts, detected_at_ts, recovered_at_ts, duration_ms, severity),
                 )
@@ -511,6 +652,244 @@ class TrackerStorage:
             },
         )
         return outage_id
+
+    def upsert_confirmed_outage(
+        self,
+        target_outage_id: Optional[int],
+        remote_id: str,
+        topic: str,
+        flight_id: Optional[int],
+        event_type: str,
+        severity: str,
+        lost_at_ts: float,
+        detected_at_ts: float,
+        recovered_at_ts: float,
+        duration_ms: float,
+        boot_id: Optional[int],
+        reset_reason: str = "",
+        drop_reason: str = "",
+        old_ip: str = "",
+        new_ip: str = "",
+        rssi_lost_dbm: Optional[int] = None,
+        rssi_rec_dbm: Optional[int] = None,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+        alt: Optional[float] = None,
+        note: str = "",
+    ) -> int:
+        """Upgrade an open/recent C2_GAP outage or insert a confirmed REBOOT / SIGNAL_LOSS row."""
+        with self._lock:
+            row_id = target_outage_id
+            if row_id is None:
+                cand = self._conn.execute(
+                    """
+                    SELECT id, flight_id FROM outages
+                    WHERE remote_id = ?
+                      AND confirmed_by_device = 0
+                      AND event_type = 'C2_GAP'
+                      AND status IN ('OPEN', 'CLOSED')
+                      AND ABS(COALESCE(recovered_at_ts, ?) - ?) <= 20.0
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (remote_id, recovered_at_ts, recovered_at_ts),
+                ).fetchone()
+                if cand is not None:
+                    row_id = int(cand["id"])
+                    if flight_id is None and cand["flight_id"] is not None:
+                        flight_id = int(cand["flight_id"])
+
+            if row_id is not None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE outages
+                    SET flight_id = COALESCE(?, flight_id),
+                        lost_at_ts = ?,
+                        recovered_at_ts = ?,
+                        duration_ms = ?,
+                        status = 'CLOSED',
+                        severity = ?,
+                        event_type = ?,
+                        confirmed_by_device = 1,
+                        boot_id = ?,
+                        reset_reason = ?,
+                        drop_reason = ?,
+                        old_ip = ?,
+                        new_ip = ?,
+                        rssi_lost_dbm = ?,
+                        rssi_rec_dbm = ?,
+                        lat = ?,
+                        lon = ?,
+                        alt = ?,
+                        note = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        flight_id,
+                        lost_at_ts,
+                        recovered_at_ts,
+                        duration_ms,
+                        severity,
+                        event_type,
+                        boot_id,
+                        reset_reason,
+                        drop_reason,
+                        old_ip,
+                        new_ip,
+                        rssi_lost_dbm,
+                        rssi_rec_dbm,
+                        lat,
+                        lon,
+                        alt,
+                        note,
+                        row_id,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    row_id = None
+
+            if row_id is None:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO outages (
+                        remote_id, topic, flight_id, lost_at_ts, detected_at_ts,
+                        recovered_at_ts, duration_ms, status, severity, note,
+                        event_type, confirmed_by_device, boot_id, reset_reason,
+                        drop_reason, old_ip, new_ip, rssi_lost_dbm, rssi_rec_dbm,
+                        lat, lon, alt
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        remote_id,
+                        topic,
+                        flight_id,
+                        lost_at_ts,
+                        detected_at_ts,
+                        recovered_at_ts,
+                        duration_ms,
+                        severity,
+                        note,
+                        event_type,
+                        boot_id,
+                        reset_reason,
+                        drop_reason,
+                        old_ip,
+                        new_ip,
+                        rssi_lost_dbm,
+                        rssi_rec_dbm,
+                        lat,
+                        lon,
+                        alt,
+                    ),
+                )
+                row_id = int(cur.lastrowid)
+            self._conn.commit()
+
+        self.write_log_line(
+            severity,
+            remote_id,
+            topic,
+            {
+                "ts": recovered_at_ts,
+                "outage_id": row_id,
+                "flight_id": flight_id,
+                "lost_at_ts": lost_at_ts,
+                "recovered_at_ts": recovered_at_ts,
+                "duration_ms": round(duration_ms, 2),
+                "boot_id": boot_id,
+                "reset_reason": reset_reason,
+                "drop_reason": drop_reason,
+                "old_ip": old_ip,
+                "new_ip": new_ip,
+                "rssi_lost_dbm": rssi_lost_dbm,
+                "rssi_rec_dbm": rssi_rec_dbm,
+                "lat": lat,
+                "lon": lon,
+                "alt": alt,
+                "note": note,
+            },
+        )
+        return row_id
+
+    def insert_info_event(
+        self,
+        remote_id: str,
+        topic: str,
+        flight_id: Optional[int],
+        event_type: str,
+        severity: str,
+        event_ts: float,
+        detected_at_ts: float,
+        duration_ms: float = 0.0,
+        boot_id: Optional[int] = None,
+        reset_reason: str = "",
+        old_ip: str = "",
+        new_ip: str = "",
+        ip_cause: str = "",
+        rssi_rec_dbm: Optional[int] = None,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+        alt: Optional[float] = None,
+        note: str = "",
+    ) -> int:
+        """Insert a standalone informational lifecycle event (FLIGHT_BOOT or IP_CHANGE)."""
+        start_ts = max(0.0, event_ts - (duration_ms / 1000.0)) if duration_ms > 0 else event_ts
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO outages (
+                    remote_id, topic, flight_id, lost_at_ts, detected_at_ts,
+                    recovered_at_ts, duration_ms, status, severity, note,
+                    event_type, confirmed_by_device, boot_id, reset_reason,
+                    old_ip, new_ip, ip_cause, rssi_rec_dbm, lat, lon, alt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INFO', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    remote_id,
+                    topic,
+                    flight_id,
+                    start_ts,
+                    detected_at_ts,
+                    event_ts,
+                    duration_ms,
+                    severity,
+                    note,
+                    event_type,
+                    boot_id,
+                    reset_reason,
+                    old_ip,
+                    new_ip,
+                    ip_cause,
+                    rssi_rec_dbm,
+                    lat,
+                    lon,
+                    alt,
+                ),
+            )
+            self._conn.commit()
+            row_id = int(cur.lastrowid)
+
+        self.write_log_line(
+            severity,
+            remote_id,
+            topic,
+            {
+                "ts": event_ts,
+                "outage_id": row_id,
+                "flight_id": flight_id,
+                "duration_ms": round(duration_ms, 2),
+                "boot_id": boot_id,
+                "reset_reason": reset_reason,
+                "old_ip": old_ip,
+                "new_ip": new_ip,
+                "ip_cause": ip_cause,
+                "rssi_rec_dbm": rssi_rec_dbm,
+                "lat": lat,
+                "lon": lon,
+                "alt": alt,
+                "note": note,
+            },
+        )
+        return row_id
 
     def insert_rate_samples(self, samples: List[Dict[str, Any]]) -> None:
         if not samples:
@@ -544,6 +923,7 @@ class TrackerStorage:
             self._conn.execute("DELETE FROM rate_samples WHERE ts < ?", (cutoff,))
             self._conn.execute("DELETE FROM outages WHERE status != 'OPEN' AND lost_at_ts < ?", (cutoff,))
             self._conn.execute("DELETE FROM flights WHERE status != 'ACTIVE' AND start_ts < ?", (cutoff,))
+            self._conn.execute("DELETE FROM device_event_receipts WHERE received_at_ts < ?", (cutoff,))
             self._conn.commit()
 
     @staticmethod
@@ -551,6 +931,7 @@ class TrackerStorage:
         remote_id: Optional[str] = None,
         min_duration_ms: float = 0.0,
         status: Optional[str] = None,
+        severity: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
         flight_id: Optional[int] = None,
@@ -569,6 +950,15 @@ class TrackerStorage:
         if status:
             clauses.append("status = ?")
             params.append(status.upper())
+        if severity:
+            sev_up = severity.upper()
+            if sev_up == "REBOOT":
+                clauses.append("severity IN ('REBOOT', 'REBOOT_SUSPECT')")
+            elif sev_up == "OUTAGE_ALL":
+                clauses.append("severity IN ('SIGNAL_LOSS', 'OUTAGE')")
+            else:
+                clauses.append("severity = ?")
+                params.append(sev_up)
         if start_ts is not None:
             clauses.append("lost_at_ts >= ?")
             params.append(start_ts)
@@ -583,6 +973,7 @@ class TrackerStorage:
         remote_id: Optional[str] = None,
         min_duration_ms: float = 0.0,
         status: Optional[str] = None,
+        severity: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
         flight_id: Optional[int] = None,
@@ -592,11 +983,12 @@ class TrackerStorage:
             remote_id=remote_id,
             min_duration_ms=min_duration_ms,
             status=status,
+            severity=severity,
             start_ts=start_ts,
             end_ts=end_ts,
             flight_id=flight_id,
         )
-        sql = f"SELECT * FROM outages {where} ORDER BY lost_at_ts DESC, id DESC LIMIT ?"
+        sql = f"SELECT * FROM outages {where} ORDER BY COALESCE(recovered_at_ts, lost_at_ts) DESC, id DESC LIMIT ?"
         params.append(max(1, min(limit, 5000)))
 
         now = time.time()
@@ -621,6 +1013,7 @@ class TrackerStorage:
         remote_id: Optional[str] = None,
         min_duration_ms: float = 0.0,
         status: Optional[str] = None,
+        severity: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
         flight_id: Optional[int] = None,
@@ -629,6 +1022,7 @@ class TrackerStorage:
             remote_id=remote_id,
             min_duration_ms=min_duration_ms,
             status=status,
+            severity=severity,
             start_ts=start_ts,
             end_ts=end_ts,
             flight_id=flight_id,
@@ -639,41 +1033,109 @@ class TrackerStorage:
             rows = self._conn.execute(sql, params).fetchall()
 
         total_count = 0
+        event_row_count = 0
         open_count = 0
         total_downtime_ms = 0.0
         max_duration_ms = 0.0
         reboot_count = 0
+        signal_loss_count = 0
         outage_count = 0
         micro_gap_count = 0
+        ip_change_count = 0
+        boot_count = 0
 
         for r in rows:
-            total_count += 1
-            dur = r["duration_ms"]
-            if r["status"] == "OPEN":
-                open_count += 1
-                if dur is None:
-                    dur = max(0.0, (now - r["lost_at_ts"]) * 1000.0)
-            if dur is not None:
-                total_downtime_ms += dur
-                if dur > max_duration_ms:
-                    max_duration_ms = dur
+            event_row_count += 1
+            st = r["status"]
             sev = r["severity"]
-            if sev == "REBOOT_SUSPECT":
+            dur = r["duration_ms"]
+
+            if st != "INFO":
+                total_count += 1
+                if st == "OPEN":
+                    open_count += 1
+                    if dur is None:
+                        dur = max(0.0, (now - r["lost_at_ts"]) * 1000.0)
+                if dur is not None:
+                    total_downtime_ms += dur
+                    if dur > max_duration_ms:
+                        max_duration_ms = dur
+
+            if sev in ("REBOOT", "REBOOT_SUSPECT"):
                 reboot_count += 1
+            elif sev == "SIGNAL_LOSS":
+                signal_loss_count += 1
+                outage_count += 1
             elif sev == "OUTAGE":
                 outage_count += 1
             elif sev == "MICRO_GAP":
                 micro_gap_count += 1
+            elif sev == "IP_CHANGE":
+                ip_change_count += 1
+            elif sev == "FLIGHT_BOOT":
+                boot_count += 1
 
         return {
             "total_count": total_count,
+            "event_row_count": event_row_count,
             "open_count": open_count,
             "total_downtime_ms": round(total_downtime_ms, 1),
             "max_duration_ms": round(max_duration_ms, 1),
             "reboot_count": reboot_count,
+            "signal_loss_count": signal_loss_count,
             "outage_count": outage_count,
             "micro_gap_count": micro_gap_count,
+            "ip_change_count": ip_change_count,
+            "boot_count": boot_count,
         }
+
+    def query_chart_markers(
+        self,
+        remote_id: str,
+        window_seconds: int = 300,
+        start_ts: Optional[float] = None,
+        end_ts: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        if start_ts is not None or end_ts is not None:
+            eff_end = end_ts if end_ts is not None else time.time()
+            eff_start = start_ts if start_ts is not None else (eff_end - max(30, min(window_seconds, 86400)))
+        else:
+            eff_end = time.time()
+            eff_start = eff_end - max(30, min(window_seconds, 86400))
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, severity, event_type, lost_at_ts, recovered_at_ts,
+                       duration_ms, reset_reason, old_ip, new_ip, ip_cause, note
+                FROM outages
+                WHERE remote_id = ?
+                  AND severity IN ('REBOOT', 'REBOOT_SUSPECT', 'FLIGHT_BOOT', 'SIGNAL_LOSS', 'IP_CHANGE')
+                  AND COALESCE(recovered_at_ts, lost_at_ts) >= ?
+                  AND lost_at_ts <= ?
+                ORDER BY COALESCE(recovered_at_ts, lost_at_ts) ASC
+                LIMIT 200
+                """,
+                (remote_id, eff_start, eff_end),
+            ).fetchall()
+
+        markers: List[Dict[str, Any]] = []
+        for r in rows:
+            ts_val = float(r["recovered_at_ts"] if r["recovered_at_ts"] is not None else r["lost_at_ts"])
+            markers.append(
+                {
+                    "id": r["id"],
+                    "ts": ts_val,
+                    "ts_local": format_ts(ts_val, self.tz),
+                    "severity": r["severity"],
+                    "reset_reason": r["reset_reason"] or "",
+                    "old_ip": r["old_ip"] or "",
+                    "new_ip": r["new_ip"] or "",
+                    "duration_ms": r["duration_ms"],
+                    "note": r["note"] or "",
+                }
+            )
+        return markers
 
     def query_rate_samples(
         self,
@@ -747,6 +1209,7 @@ class TrackerStorage:
         remote_id: Optional[str] = None,
         min_duration_ms: float = 0.0,
         status: Optional[str] = None,
+        severity: Optional[str] = None,
         start_ts: Optional[float] = None,
         end_ts: Optional[float] = None,
         flight_id: Optional[int] = None,
@@ -755,6 +1218,7 @@ class TrackerStorage:
             remote_id=remote_id,
             min_duration_ms=min_duration_ms,
             status=status,
+            severity=severity,
             start_ts=start_ts,
             end_ts=end_ts,
             flight_id=flight_id,
@@ -769,10 +1233,23 @@ class TrackerStorage:
                 "topic",
                 "status",
                 "severity",
+                "event_type",
+                "confirmed_by_device",
                 "lost_at_utc7",
                 "detected_at_utc7",
                 "recovered_at_utc7",
                 "duration_ms",
+                "boot_id",
+                "reset_reason",
+                "drop_reason",
+                "old_ip",
+                "new_ip",
+                "ip_cause",
+                "rssi_lost_dbm",
+                "rssi_rec_dbm",
+                "lat",
+                "lon",
+                "alt",
                 "note",
             ]
         )
@@ -784,10 +1261,23 @@ class TrackerStorage:
                     r["topic"],
                     r["status"],
                     r["severity"],
+                    r.get("event_type", ""),
+                    r.get("confirmed_by_device", 0),
                     r["lost_at_local"] or "",
                     r["detected_at_local"] or "",
                     r["recovered_at_local"] or "",
                     r["duration_ms"] if r["duration_ms"] is not None else "",
+                    r.get("boot_id") if r.get("boot_id") is not None else "",
+                    r.get("reset_reason") or "",
+                    r.get("drop_reason") or "",
+                    r.get("old_ip") or "",
+                    r.get("new_ip") or "",
+                    r.get("ip_cause") or "",
+                    r.get("rssi_lost_dbm") if r.get("rssi_lost_dbm") is not None else "",
+                    r.get("rssi_rec_dbm") if r.get("rssi_rec_dbm") is not None else "",
+                    r.get("lat") if r.get("lat") is not None else "",
+                    r.get("lon") if r.get("lon") is not None else "",
+                    r.get("alt") if r.get("alt") is not None else "",
                     r.get("note", ""),
                 ]
             )
@@ -798,5 +1288,3 @@ class TrackerStorage:
             for h in list(logger.handlers):
                 h.close()
                 logger.removeHandler(h)
-        with self._lock:
-            self._conn.close()

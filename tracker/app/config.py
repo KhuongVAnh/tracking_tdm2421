@@ -20,6 +20,7 @@ class Settings:
     db_path: str
     event_log_path: str
     event_jsonl_path: str
+    mqtt_event_topic: str = "p3000m/c2/+/event/+"
 
     @property
     def tz(self) -> timezone:
@@ -28,11 +29,12 @@ class Settings:
 
 def load_settings() -> Settings:
     return Settings(
-        mqtt_host=os.getenv("MQTT_HOST", "mosquitto"),
-        mqtt_port=int(os.getenv("MQTT_PORT", "1883")),
+        mqtt_host=os.getenv("MQTT_HOST", "103.253.20.32"),
+        mqtt_port=int(os.getenv("MQTT_PORT", "10002")),
         mqtt_user=os.getenv("MQTT_USER", "pilot"),
         mqtt_pass=os.getenv("MQTT_PASS", "pilot123"),
         mqtt_topic=os.getenv("MQTT_TOPIC", "p3000m/c2/+/tx"),
+        mqtt_event_topic=os.getenv("MQTT_EVENT_TOPIC", "p3000m/c2/+/event/+"),
         loss_timeout_ms=max(50, int(os.getenv("LOSS_TIMEOUT_MS", "250"))),
         flight_end_timeout_sec=max(5, int(os.getenv("FLIGHT_END_TIMEOUT_SEC", "120"))),
         watcher_interval_ms=max(5, int(os.getenv("WATCHER_INTERVAL_MS", "20"))),

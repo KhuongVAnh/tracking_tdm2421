@@ -31,11 +31,12 @@ services:
     ports:
       - "${WEB_PUBLIC_PORT:-10003}:8000"
     environment:
-      - MQTT_HOST=mosquitto
-      - MQTT_PORT=1883
+      - MQTT_HOST=${MQTT_HOST:-mosquitto}
+      - MQTT_PORT=${MQTT_PORT:-1883}
       - MQTT_USER=${MQTT_USER:-pilot}
       - MQTT_PASS=${MQTT_PASS:-pilot123}
       - MQTT_TOPIC=${MQTT_TOPIC:-p3000m/c2/+/tx}
+      - MQTT_EVENT_TOPIC=${MQTT_EVENT_TOPIC:-p3000m/c2/+/event/+}
       - LOSS_TIMEOUT_MS=${LOSS_TIMEOUT_MS:-250}
       - FLIGHT_END_TIMEOUT_SEC=${FLIGHT_END_TIMEOUT_SEC:-120}
       - WATCHER_INTERVAL_MS=${WATCHER_INTERVAL_MS:-20}

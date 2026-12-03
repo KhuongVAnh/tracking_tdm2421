@@ -81,6 +81,7 @@ def api_events(
     remote_id: Optional[str] = Query(default=None),
     min_duration_ms: float = Query(default=0.0, ge=0.0),
     status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
     start_ts: Optional[float] = Query(default=None),
     end_ts: Optional[float] = Query(default=None),
     flight_id: Optional[int] = Query(default=None, ge=1),
@@ -89,11 +90,13 @@ def api_events(
     _validate_range(start_ts, end_ts)
     rid = remote_id or None
     st = status or None
+    sev = severity or None
     return {
         "events": storage.query_outages(
             remote_id=rid,
             min_duration_ms=min_duration_ms,
             status=st,
+            severity=sev,
             start_ts=start_ts,
             end_ts=end_ts,
             flight_id=flight_id,
@@ -103,6 +106,7 @@ def api_events(
             remote_id=rid,
             min_duration_ms=min_duration_ms,
             status=st,
+            severity=sev,
             start_ts=start_ts,
             end_ts=end_ts,
             flight_id=flight_id,
@@ -143,6 +147,12 @@ def api_timeseries(
             start_ts=eff_start,
             end_ts=eff_end,
         ),
+        "markers": storage.query_chart_markers(
+            eff_rid,
+            window_seconds=window_seconds,
+            start_ts=eff_start,
+            end_ts=eff_end,
+        ),
     }
 
 
@@ -151,6 +161,7 @@ def api_export_csv(
     remote_id: Optional[str] = Query(default=None),
     min_duration_ms: float = Query(default=0.0, ge=0.0),
     status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
     start_ts: Optional[float] = Query(default=None),
     end_ts: Optional[float] = Query(default=None),
     flight_id: Optional[int] = Query(default=None, ge=1),
@@ -160,6 +171,7 @@ def api_export_csv(
         remote_id=remote_id or None,
         min_duration_ms=min_duration_ms,
         status=status or None,
+        severity=severity or None,
         start_ts=start_ts,
         end_ts=end_ts,
         flight_id=flight_id,

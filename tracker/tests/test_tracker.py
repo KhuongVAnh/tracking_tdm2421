@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import sys
@@ -7,8 +8,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.config import Settings
-from app.mavlink_inspect import extract_remote_id, inspect_mavlink_payload
+from app.config import Settings, load_settings
+from app.mavlink_inspect import extract_event_subtopic, extract_remote_id, inspect_mavlink_payload
 from app.storage import TrackerStorage, format_date
 from app.tracker import MqttSignalTracker
 
@@ -34,9 +35,29 @@ def make_settings(tmp: str) -> Settings:
 
 
 class TestMavlinkAndTracker(unittest.TestCase):
+    def test_default_broker_settings(self):
+        old_host = os.environ.pop("MQTT_HOST", None)
+        old_port = os.environ.pop("MQTT_PORT", None)
+        try:
+            cfg = load_settings()
+            self.assertEqual(cfg.mqtt_host, "103.253.20.32")
+            self.assertEqual(cfg.mqtt_port, 10002)
+            self.assertEqual(cfg.mqtt_event_topic, "p3000m/c2/+/event/+")
+        finally:
+            if old_host is not None:
+                os.environ["MQTT_HOST"] = old_host
+            if old_port is not None:
+                os.environ["MQTT_PORT"] = old_port
+
     def test_extract_remote_id(self):
         self.assertEqual(extract_remote_id("p3000m/c2/1866ASDD0000VT5/tx"), "1866ASDD0000VT5")
         self.assertEqual(extract_remote_id("custom/c2/DRONE_01/tx"), "DRONE_01")
+        self.assertEqual(extract_remote_id("p3000m/c2/1866ASDD0000VT5/event/boot"), "1866ASDD0000VT5")
+        self.assertEqual(extract_remote_id("p3000m/c2/1866ASDD0000VT5/event/outage"), "1866ASDD0000VT5")
+        self.assertEqual(extract_remote_id("p3000m/c2/1866ASDD0000VT5/event/ip"), "1866ASDD0000VT5")
+        self.assertEqual(extract_remote_id("p3000m/c2/1866ASDD0000VT5/event/hb"), "1866ASDD0000VT5")
+        self.assertEqual(extract_event_subtopic("p3000m/c2/1866ASDD0000VT5/event/boot"), "boot")
+        self.assertIsNone(extract_event_subtopic("p3000m/c2/1866ASDD0000VT5/tx"))
 
     def test_inspect_mavlink_v2_frames(self):
         # MAVLink v2 HEARTBEAT (#0, payload len 9 -> total 10+9+2=21 bytes)
@@ -90,7 +111,7 @@ class TestMavlinkAndTracker(unittest.TestCase):
                 self.assertEqual(len(open_events), 1)
                 self.assertEqual(open_events[0]["remote_id"], "1866ASDD0000VT5")
 
-                # t = 107.600: packet recovers (7.5s gap from 100.100) -> CLOSED REBOOT_SUSPECT
+                # t = 107.600: packet recovers (7.5s unconfirmed C2 gap from 100.100) -> CLOSED OUTAGE (not blind REBOOT)
                 tracker.handle_packet(topic, b"\xFD\x09" + b"\x00" * 19, now_mono=107.600, now_wall=base_wall + 7.600)
                 tracker.drain_write_queue_sync()
                 snap2 = tracker.get_status_snapshot()
@@ -100,13 +121,15 @@ class TestMavlinkAndTracker(unittest.TestCase):
                 closed_events = storage.query_outages(status="CLOSED")
                 self.assertEqual(len(closed_events), 1)
                 self.assertAlmostEqual(closed_events[0]["duration_ms"], 7500.0, places=1)
-                self.assertEqual(closed_events[0]["severity"], "REBOOT_SUSPECT")
+                self.assertEqual(closed_events[0]["severity"], "OUTAGE")
+                self.assertEqual(closed_events[0]["confirmed_by_device"], 0)
                 self.assertTrue(os.path.exists(settings.event_log_path))
                 self.assertTrue(os.path.exists(settings.event_jsonl_path))
 
                 summary = storage.query_outage_summary()
                 self.assertEqual(summary["total_count"], 1)
-                self.assertEqual(summary["reboot_count"], 1)
+                self.assertEqual(summary["reboot_count"], 0)
+                self.assertEqual(summary["outage_count"], 1)
                 self.assertEqual(summary["open_count"], 0)
                 self.assertAlmostEqual(summary["max_duration_ms"], 7500.0, places=1)
 
@@ -257,7 +280,209 @@ class TestMavlinkAndTracker(unittest.TestCase):
             try:
                 cols = {r[1] for r in storage._conn.execute("PRAGMA table_info(outages)").fetchall()}
                 self.assertIn("flight_id", cols)
+                self.assertIn("confirmed_by_device", cols)
+                self.assertIn("old_ip", cols)
+                self.assertIn("new_ip", cols)
                 self.assertEqual(storage.get_next_flight_no("1866ASDD0000VT5", "2026-11-27"), 1)
+            finally:
+                storage.close()
+
+    def test_boot_vs_flight_end_and_retained_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(tmp)
+            storage = TrackerStorage(
+                db_path=settings.db_path,
+                event_log_path=settings.event_log_path,
+                event_jsonl_path=settings.event_jsonl_path,
+                tz=settings.tz,
+            )
+            try:
+                tracker = MqttSignalTracker(settings, storage)
+                rid = "1866ASDD0000VT5"
+                tx_topic = f"p3000m/c2/{rid}/tx"
+                boot_topic = f"p3000m/c2/{rid}/event/boot"
+                pkt = b"\xFD\x09" + b"\x00" * 19
+                t0 = 1795745000.0
+
+                # 1) Cold power-on -> FLIGHT_BOOT (INFO, NOT counted in total_reboots)
+                boot1 = json.dumps({
+                    "v": 1, "type": "BOOT", "rid": rid, "boot_id": 1, "seq": 1,
+                    "reset_reason": "POWERON",
+                    "boot_ts_ms": int((t0 - 6.2) * 1000), "connected_ts_ms": int(t0 * 1000),
+                    "boot_to_net_ms": 6200, "uptime_ms": 6200, "end_mono_ms": 6200,
+                    "ip": "10.24.1.10", "rssi_dbm": -73, "csq": 20,
+                    "gps": {"valid": True, "lat": 21.02851, "lon": 105.85417, "alt": 18.5},
+                }).encode()
+                tracker.handle_event_packet(boot_topic, boot1, is_retained=False, now_mono=10.0, now_wall=t0)
+                # Duplicate retained delivery of same (boot_id=1, seq=1) -> ignored
+                tracker.handle_event_packet(boot_topic, boot1, is_retained=True, now_mono=10.2, now_wall=t0 + 0.2)
+                tracker.handle_packet(tx_topic, pkt, now_mono=10.5, now_wall=t0 + 0.5)
+                tracker.drain_write_queue_sync()
+
+                dev = tracker.get_status_snapshot()["devices"][0]
+                self.assertEqual(dev["total_reboots"], 0)
+                self.assertEqual(dev["total_outages"], 0)
+                self.assertEqual(dev["current_ip"], "10.24.1.10")
+                self.assertEqual(dev["last_boot_id"], 1)
+                self.assertEqual(len(storage.query_outages(severity="FLIGHT_BOOT")), 1)
+
+                # 2) Mid-flight power dip / reboot at t0 + 15s (< 120s active session) -> REBOOT fault!
+                tracker.check_timeouts_and_sample(now_mono=11.0, now_wall=t0 + 1.0, sample_now=True)
+                boot2 = json.dumps({
+                    "v": 1, "type": "BOOT", "rid": rid, "boot_id": 2, "seq": 1,
+                    "reset_reason": "POWERON", "ts": int(t0 + 15), "uptime_ms": 5800,
+                    "ip": "10.24.1.11", "rssi_dbm": -75,
+                }).encode()
+                tracker.handle_event_packet(boot_topic, boot2, is_retained=False, now_mono=25.0, now_wall=t0 + 15.0)
+                tracker.drain_write_queue_sync()
+
+                dev = tracker.get_status_snapshot()["devices"][0]
+                self.assertEqual(dev["total_reboots"], 1)
+                self.assertEqual(dev["total_outages"], 1)
+                self.assertEqual(dev["status"], "ONLINE")
+                reboots = storage.query_outages(severity="REBOOT")
+                self.assertEqual(len(reboots), 1)
+                self.assertEqual(reboots[0]["confirmed_by_device"], 1)
+                self.assertEqual(reboots[0]["boot_id"], 2)
+
+                # 3) End of flight (>= 120s silence) -> FLIGHT_ENDED
+                tracker.check_timeouts_and_sample(now_mono=150.0, now_wall=t0 + 140.0, sample_now=True)
+                tracker.drain_write_queue_sync()
+                self.assertEqual(tracker.get_status_snapshot()["devices"][0]["status"], "FLIGHT_ENDED")
+
+                # 4) Next flight normal power-on after >= 120s -> FLIGHT_BOOT (Flight #2, total_reboots stays 1)
+                boot3 = json.dumps({
+                    "v": 1, "type": "BOOT", "rid": rid, "boot_id": 3, "seq": 1,
+                    "reset_reason": "POWERON", "ts": int(t0 + 200), "uptime_ms": 5500,
+                    "ip": "10.24.2.50", "rssi_dbm": -71,
+                }).encode()
+                tracker.handle_event_packet(boot_topic, boot3, is_retained=False, now_mono=210.0, now_wall=t0 + 200.0)
+                tracker.drain_write_queue_sync()
+
+                dev = tracker.get_status_snapshot()["devices"][0]
+                self.assertEqual(dev["current_flight_no"], 2)
+                self.assertEqual(dev["total_reboots"], 1)
+                self.assertEqual(len(storage.query_outages(severity="FLIGHT_BOOT")), 2)
+
+                # 5) Even after >= 120s rest, an abnormal reset_reason (TASK_WDT) MUST count as REBOOT!
+                tracker.check_timeouts_and_sample(now_mono=340.0, now_wall=t0 + 330.0, sample_now=True)
+                boot4 = json.dumps({
+                    "v": 1, "type": "BOOT", "rid": rid, "boot_id": 4, "seq": 1,
+                    "reset_reason": "TASK_WDT", "ts": int(t0 + 400), "uptime_ms": 5100,
+                    "ip": "10.24.2.51", "rssi_dbm": -77,
+                }).encode()
+                tracker.handle_event_packet(boot_topic, boot4, is_retained=False, now_mono=410.0, now_wall=t0 + 400.0)
+                tracker.drain_write_queue_sync()
+
+                self.assertEqual(tracker.get_status_snapshot()["devices"][0]["total_reboots"], 2)
+                self.assertEqual(len(storage.query_outages(severity="REBOOT")), 2)
+            finally:
+                storage.close()
+
+    def test_outage_and_ip_change_two_rows_both_orders_and_bench_hb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(tmp)
+            storage = TrackerStorage(
+                db_path=settings.db_path,
+                event_log_path=settings.event_log_path,
+                event_jsonl_path=settings.event_jsonl_path,
+                tz=settings.tz,
+            )
+            try:
+                tracker = MqttSignalTracker(settings, storage)
+                rid = "1866ASDD0000VT5"
+                tx_topic = f"p3000m/c2/{rid}/tx"
+                outage_topic = f"p3000m/c2/{rid}/event/outage"
+                ip_topic = f"p3000m/c2/{rid}/event/ip"
+                hb_topic = f"p3000m/c2/{rid}/event/hb"
+                pkt = b"\xFD\x09" + b"\x00" * 19
+                t0 = time.time() - 60.0
+
+                # Order A: C2 LOST -> event/outage + event/ip arrive BEFORE next C2 tx
+                tracker.handle_packet(tx_topic, pkt, now_mono=100.0, now_wall=t0)
+                tracker.check_timeouts_and_sample(now_mono=100.35, now_wall=t0 + 0.35, sample_now=True)
+                outage1 = json.dumps({
+                    "v": 1, "type": "OUTAGE", "rid": rid, "boot_id": 5, "seq": 2,
+                    "lost_ts": int(t0), "rec_ts": int(t0 + 8), "duration_ms": 8200,
+                    "drop_reason": "pdp_lost", "old_ip": "10.10.1.5", "ip": "10.99.8.7",
+                    "rssi_lost_dbm": -109, "rssi_rec_dbm": -79,
+                    "gps_lost": {"lat": 21.01001, "lon": 105.81002, "alt": 42.0},
+                }).encode()
+                ip1 = json.dumps({
+                    "v": 1, "type": "IP_CHANGE", "rid": rid, "boot_id": 5, "seq": 3,
+                    "ts": int(t0 + 8), "old_ip": "10.10.1.5", "new_ip": "10.99.8.7",
+                    "cause": "after_outage", "rssi_dbm": -79,
+                    "gps": {"lat": 21.01055, "lon": 105.81088, "alt": 43.0},
+                }).encode()
+                tracker.handle_event_packet(outage_topic, outage1, is_retained=False, now_mono=108.2, now_wall=t0 + 8.2)
+                tracker.handle_event_packet(ip_topic, ip1, is_retained=False, now_mono=108.25, now_wall=t0 + 8.25)
+                tracker.handle_packet(tx_topic, pkt, now_mono=108.3, now_wall=t0 + 8.3)
+                tracker.drain_write_queue_sync()
+
+                dev = tracker.get_status_snapshot()["devices"][0]
+                self.assertEqual(dev["total_outages"], 1)
+                self.assertEqual(dev["total_ip_changes"], 1)
+                self.assertEqual(dev["current_ip"], "10.99.8.7")
+                self.assertAlmostEqual(dev["total_downtime_ms"], 8200.0, places=1)
+
+                # Order B: C2 LOST -> C2 tx arrives FIRST -> event/outage arrives 0.2s AFTER -> upgrades in-place!
+                tracker.check_timeouts_and_sample(now_mono=108.7, now_wall=t0 + 8.7, sample_now=True)
+                tracker.handle_packet(tx_topic, pkt, now_mono=112.5, now_wall=t0 + 12.5)
+                outage2 = json.dumps({
+                    "v": 1, "type": "OUTAGE", "rid": rid, "boot_id": 5, "seq": 4,
+                    "lost_ts": int(t0 + 8), "rec_ts": int(t0 + 12), "duration_ms": 4100,
+                    "drop_reason": "socket_closed", "old_ip": "10.99.8.7", "ip": "10.99.8.7",
+                    "rssi_lost_dbm": -103, "rssi_rec_dbm": -81,
+                }).encode()
+                tracker.handle_event_packet(outage_topic, outage2, is_retained=False, now_mono=112.7, now_wall=t0 + 12.7)
+                tracker.drain_write_queue_sync()
+
+                dev = tracker.get_status_snapshot()["devices"][0]
+                self.assertEqual(dev["total_outages"], 2)
+                self.assertAlmostEqual(dev["total_downtime_ms"], 12300.0, places=1)
+                sig_rows = storage.query_outages(severity="SIGNAL_LOSS")
+                ip_rows = storage.query_outages(severity="IP_CHANGE")
+                self.assertEqual(len(sig_rows), 2)
+                self.assertEqual(len(ip_rows), 1)
+
+                summary = storage.query_outage_summary()
+                self.assertEqual(summary["total_count"], 2)
+                self.assertEqual(summary["event_row_count"], 3)
+                self.assertEqual(summary["signal_loss_count"], 2)
+                self.assertEqual(summary["ip_change_count"], 1)
+                self.assertAlmostEqual(summary["total_downtime_ms"], 12300.0, places=1)
+
+                markers = storage.query_chart_markers(rid, window_seconds=300)
+                self.assertEqual(len(markers), 3)
+                csv_out = storage.export_outages_csv(remote_id=rid)
+                self.assertIn("10.99.8.7", csv_out)
+                self.assertIn("SIGNAL_LOSS", csv_out)
+                self.assertIn("IP_CHANGE", csv_out)
+
+                # Standalone bench device WITHOUT FC (only BOOT + 10s HB, zero C2 tx packets)
+                bench_rid = "BENCH_NO_FC_01"
+                tracker.handle_event_packet(
+                    f"p3000m/c2/{bench_rid}/event/boot",
+                    json.dumps({
+                        "v": 1, "type": "BOOT", "rid": bench_rid, "boot_id": 1, "seq": 1,
+                        "reset_reason": "POWERON", "ts": int(t0 + 20), "uptime_ms": 4000, "ip": "10.50.0.2",
+                    }).encode(),
+                    is_retained=False,
+                    now_mono=200.0,
+                    now_wall=t0 + 20.0,
+                )
+                tracker.check_timeouts_and_sample(now_mono=205.0, now_wall=t0 + 25.0, sample_now=True)
+                tracker.handle_event_packet(
+                    f"p3000m/c2/{bench_rid}/event/hb",
+                    json.dumps({"v": 1, "type": "HB", "rid": bench_rid, "boot_id": 1, "ip": "10.50.0.2", "rssi_dbm": -70}).encode(),
+                    is_retained=False,
+                    now_mono=210.0,
+                    now_wall=t0 + 30.0,
+                )
+                tracker.drain_write_queue_sync()
+                bench_dev = next(d for d in tracker.get_status_snapshot()["devices"] if d["remote_id"] == bench_rid)
+                self.assertEqual(bench_dev["status"], "ONLINE")
+                self.assertEqual(bench_dev["total_outages"], 0)
             finally:
                 storage.close()
 
